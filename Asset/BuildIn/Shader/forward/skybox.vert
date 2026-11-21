@@ -13,7 +13,8 @@ void main()
 
     mat4 model              = FetchModel(objectID);
     uint index              = FetchIndex(objectID, indexOffset);
-    vec4 pos                = FetchPos(objectID, index);
+    uint vertex             = FetchVertex(objectID);
+    vec4 pos                = FetchVertexPos(vertex, index);
     
     OUT_CUBE_SAMPLE_VECTOR  = pos.xyz;
     OUT_ID                  = objectID;

@@ -43,7 +43,7 @@ void DeferredLightingPass::Build(RDGBuilder& builder)
     RDGTextureHandle materialParams = builder.GetTexture("G-Buffer Specular F0/Roughness");
     RDGTextureHandle ior             = builder.GetTexture("G-Buffer IOR");
 
-    RDGTextureHandle outColor = builder.GetOrCreateTexture("Noisy HDR Color")
+    RDGTextureHandle outColor = builder.GetOrCreateTexture("DI Noisy HDR Color")
         .Exetent({windowExtent.width, windowExtent.height, 1})
         .Format(EngineContext::Render()->GetHdrColorFormat())
         .ArrayLayers(1)
@@ -53,15 +53,36 @@ void DeferredLightingPass::Build(RDGBuilder& builder)
         .AllowRenderTarget()
         .Finish();
 
+    // b-1刀：太阳直射SIGMA信号（rgb=不带影直射/a=penumbra噪声影）；sigmaPath=0时无人写无人读=纯占位
+    RDGTextureHandle sunDirect = builder.GetOrCreateTexture("Sun Direct Noisy HDR")
+        .Exetent({windowExtent.width, windowExtent.height, 1})
+        .Format(EngineContext::Render()->GetHdrColorFormat())
+        .ArrayLayers(1)
+        .MipLevels(1)
+        .MemoryUsage(MEMORY_USAGE_GPU_ONLY)
+        .AllowReadWrite()
+        .AllowRenderTarget()
+        .Finish();
+
+    // 变体刀（11-12）：TRANSLUCENCY变体的IN_TRANSLUCENCY输入（x=lit旗标/yzw=透射色，opaque恒0）
+    RDGTextureHandle sunTranslucency = builder.GetOrCreateTexture("Sun Translucency Noisy")
+        .Exetent({windowExtent.width, windowExtent.height, 1})
+        .Format(FORMAT_R8G8B8A8_UNORM)
+        .ArrayLayers(1)
+        .MipLevels(1)
+        .MemoryUsage(MEMORY_USAGE_GPU_ONLY)
+        .AllowReadWrite()
+        .Finish();
+
     if( IsEnabled() &&
         !EngineContext::Render()->IsPassEnabled(RESTIR_DI_PASS) &&
         !EngineContext::Render()->IsPassEnabled(RAY_TRACING_BASE_PASS) &&
         !EngineContext::Render()->IsPassEnabled(PATH_TRACING_PASS))
     {
-        // 链式RMW：①local覆盖写(local直接光+emission) → ②方向灯非太阳(条件声明) → ③sun(RMW) → ④composite(RMW终写)
+        // 链式RMW：①local覆盖写(local直接光+emission) → ②方向灯非太阳(条件声明) → ③sun(RMW)
         // 跳过逻辑与单体时代等价：三旗任一启用则全家不声明
 
-        // 阶段① 局部灯块 //////////////////////////////////////////////////////////////////////
+        // 局部灯块 //////////////////////////////////////////////////////////////////////
         builder.CreateComputePass(GetName() + " Local")
             .RootSignature(rootSignature)
             .Shaders({localShader.shader})
@@ -75,17 +96,13 @@ void DeferredLightingPass::Build(RDGBuilder& builder)
             .Read(2, SET2_BINDING_GBUFFER_IOR, 0, ior)
             .ReadWrite(2, SET2_BINDING_FINAL_COLOR, 0, outColor)
             .Execute([&](RDGPassContext context) {
-                DeferredLightingSetting newSetting = setting;
-                if (EngineContext::Render()->IsPassEnabled(RESTIR_GI_PASS))
-                    newSetting.directOnly = 1;
-
                 Extent2D extent = EngineContext::Render()->GetWindowsExtent();
                 RHICommandListRef command = context.command;
                 command->SetComputePipeline(localPipeline);
                 command->BindDescriptorSet(EngineContext::RenderResource()->GetPerFrameDescriptorSet(), 0);
                 command->BindDescriptorSet(EngineContext::RenderResource()->GetPoolDescriptorSet(), 1);
                 command->BindDescriptorSet(context.descriptors[2], 2);
-                command->PushConstants(&newSetting, sizeof(DeferredLightingSetting), SHADER_FREQUENCY_COMPUTE);
+                command->PushConstants(&setting, sizeof(DeferredLightingSetting), SHADER_FREQUENCY_COMPUTE);
                 command->Dispatch(Math::CeilDivide(extent.width, 16), Math::CeilDivide(extent.height, 16), 1);
             })
             .Finish();
@@ -110,25 +127,23 @@ void DeferredLightingPass::Build(RDGBuilder& builder)
                 .Read(2, SET2_BINDING_GBUFFER_SPECULAR_F0_ROUGHNESS, 0, materialParams)
                 .Read(2, SET2_BINDING_GBUFFER_IOR, 0, ior)
                 .ReadWrite(2, SET2_BINDING_FINAL_COLOR, 0, outColor)
+                .ReadWrite(2, SET2_BINDING_SUN_DIRECT_COLOR, 0, sunDirect)
+                .ReadWrite(2, SET2_BINDING_SUN_TRANSLUCENCY, 0, sunTranslucency)   // 变体刀：lit旗标
                 .Execute([&](RDGPassContext context) {
-                    DeferredLightingSetting newSetting = setting;
-                    if (EngineContext::Render()->IsPassEnabled(RESTIR_GI_PASS))
-                        newSetting.directOnly = 1;
-
                     Extent2D extent = EngineContext::Render()->GetWindowsExtent();
                     RHICommandListRef command = context.command;
                     command->SetComputePipeline(sunPipeline);
                     command->BindDescriptorSet(EngineContext::RenderResource()->GetPerFrameDescriptorSet(), 0);
                     command->BindDescriptorSet(EngineContext::RenderResource()->GetPoolDescriptorSet(), 1);
                     command->BindDescriptorSet(context.descriptors[2], 2);
-                    command->PushConstants(&newSetting, sizeof(DeferredLightingSetting), SHADER_FREQUENCY_COMPUTE);
+                    command->PushConstants(&setting, sizeof(DeferredLightingSetting), SHADER_FREQUENCY_COMPUTE);
                     command->Dispatch(Math::CeilDivide(extent.width, 16), Math::CeilDivide(extent.height, 16), 1);
                 })
                 .Finish();
         }
 
-        // 阶段④ 间接+合成 /////////////////////////////////////////////////////////////////////
-        auto compositePass = builder.CreateComputePass(GetName() + " Composite")
+        // Debug /////////////////////////////////////////////////////////////////////
+        auto compositePass = builder.CreateComputePass(GetName() + " Debug")
             .RootSignature(rootSignature)
             .Shaders({compositeShader.shader})
             .Read(2, SET2_BINDING_HISTORY_DEPTH, 0, builder.GetTexture("Depth"))
@@ -138,30 +153,15 @@ void DeferredLightingPass::Build(RDGBuilder& builder)
             .Read(2, SET2_BINDING_GBUFFER_GEOMETRIC_NORMAL_AO, 0, geometricNormal)
             .Read(2, SET2_BINDING_GBUFFER_SPECULAR_F0_ROUGHNESS, 0, materialParams)
             .Read(2, SET2_BINDING_GBUFFER_IOR, 0, ior)
-            .ReadWrite(2, SET2_BINDING_FINAL_COLOR, 0, outColor);
-        for(auto& volumeLight : EngineContext::Render()->GetLightManager()->GetVolumeLights())
-        {
-            uint32_t vid = volumeLight->GetVolumeLightID();
-            RDGTextureHandle irr = builder.GetOrCreateTexture("Volume Light Irradiance [" + std::to_string(vid) + "]")
-                .Import(volumeLight->GetTextres().irradianceTex->texture).Finish();
-            RDGTextureHandle dep = builder.GetOrCreateTexture("Volume Light Depth [" + std::to_string(vid) + "]")
-                .Import(volumeLight->GetTextres().depthTex->texture).Finish();
-            compositePass.Read(2, SET2_BINDING_VOLUME_LIGHT_IRRADIANCE, vid, irr, VIEW_TYPE_2D, {});
-            compositePass.Read(2, SET2_BINDING_VOLUME_LIGHT_DEPTH, vid, dep, VIEW_TYPE_2D, {});
-        }
-        compositePass
+            .ReadWrite(2, SET2_BINDING_FINAL_COLOR, 0, outColor)
             .Execute([&](RDGPassContext context) {
-                DeferredLightingSetting newSetting = setting;
-                if (EngineContext::Render()->IsPassEnabled(RESTIR_GI_PASS))
-                    newSetting.directOnly = 1;
-
                 Extent2D extent = EngineContext::Render()->GetWindowsExtent();
                 RHICommandListRef command = context.command;
                 command->SetComputePipeline(compositePipeline);
                 command->BindDescriptorSet(EngineContext::RenderResource()->GetPerFrameDescriptorSet(), 0);
                 command->BindDescriptorSet(EngineContext::RenderResource()->GetPoolDescriptorSet(), 1);
                 command->BindDescriptorSet(context.descriptors[2], 2);
-                command->PushConstants(&newSetting, sizeof(DeferredLightingSetting), SHADER_FREQUENCY_COMPUTE);
+                command->PushConstants(&setting, sizeof(DeferredLightingSetting), SHADER_FREQUENCY_COMPUTE);
                 command->Dispatch(Math::CeilDivide(extent.width, 16), Math::CeilDivide(extent.height, 16), 1);
             })
             .Finish();

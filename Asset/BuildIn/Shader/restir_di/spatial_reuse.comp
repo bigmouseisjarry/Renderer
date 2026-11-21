@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_ray_tracing : enable
+#extension GL_EXT_samplerless_texture_functions : enable
 #extension GL_ARB_separate_shader_objects : enable
 #extension GL_GOOGLE_include_directive : enable
 
@@ -30,6 +31,7 @@ void main()
     vec3 F0         = gbffer6.rgb;
     vec4 worldPos   = DepthToWorld(uv); 
 	float depth 	= FetchDepthTex(pixel);
+    SurfaceInfo S   = FetchRestirDISurface(pixel);    // 刀②2c：权威DecodeGBuffer
 
 	// 空域复用Reservoir //////////////////////////////////
 
@@ -79,9 +81,7 @@ void main()
 			}
 
 			DIReservoir randRes = RESTIR_DI_RESERVOIRS[randIndex];
-			float newPHat = EvaluatePHat(
-					randRes.sampl.lightID, worldPos.xyz, normal,
-					diffuse, roughness, F0, specF);
+			float newPHat = EvaluatePHat(randRes.sampl.lightID, S, worldPos.xyz);
 			CombineDIReservoirs(res, randRes, newPHat, randState);
 		}
 
@@ -117,7 +117,7 @@ void main()
 
 				if(RESTIR_DI_SETTING.visibilityReuse != 0)		// 可见性测试是最主要的性能开销
 				{
-					bool shadowed = RayQueryVisibility(neighborWorldPos.xyz, LIGHTS.slot[res.sampl.lightID].position_range.xyz, GLOBAL_SETTING.rayTracingOffset);
+					bool shadowed = RayQueryVisibility(neighborWorldPos.xyz, LIGHTS.slot[res.sampl.lightID].position_range.xyz, GLOBAL_SETTING.rayTracingOffset, 0xFF);
 					if(shadowed) continue;
 				}
 						
@@ -126,7 +126,7 @@ void main()
 
 			if(RESTIR_DI_SETTING.visibilityReuse != 0)
 			{
-				bool shadowed = RayQueryVisibility(worldPos.xyz, LIGHTS.slot[res.sampl.lightID].position_range.xyz, GLOBAL_SETTING.rayTracingOffset);
+				bool shadowed = RayQueryVisibility(worldPos.xyz, LIGHTS.slot[res.sampl.lightID].position_range.xyz, GLOBAL_SETTING.rayTracingOffset, 0xFF);
 				if(shadowed) 
 				{
 					CleanDIReservoir(res);			

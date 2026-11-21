@@ -5,8 +5,10 @@
 
 #include "include/common.glsl"
 
+// 干净镜面排水（2026-11-10误删后自git HEAD恢复；filter退役后本pass无条件跑——SSSR整体依赖NRD开启）：
+// resolve侧roughness<0.025的样本dist标负（无需NRD降噪）→此处直通DI终值并清零降噪通道，防gi_merge双算
 layout(push_constant) uniform SSSRSetting {
-    int mode;
+    int UseHiz;
     int maxMip;
     int startMip;
     int endMip;
@@ -21,16 +23,14 @@ layout(push_constant) uniform SSSRSetting {
 
     int enableSkybox;
 	int reflectionOnly;
-    int visualizeHitUV;
-    int visualizeHitMask;
 
 } SETTING;
 
 #define THREAD_SIZE_X 16
 #define THREAD_SIZE_Y 16
 #define THREAD_SIZE_Z 1
-layout (local_size_x = THREAD_SIZE_X, 
-		local_size_y = THREAD_SIZE_Y, 
+layout (local_size_x = THREAD_SIZE_X,
+		local_size_y = THREAD_SIZE_Y,
 		local_size_z = THREAD_SIZE_Z) in;
 void main() {
 
@@ -38,7 +38,7 @@ void main() {
 
     vec2 uv             = ScreenPixToUV(pixel);
     vec3 screenColor        = (SETTING.reflectionOnly == 0) ? imageLoad(OUT_COLOR, ivec2(pixel.xy)).xyz : vec3(0.0f);
-    vec4 currentColor       = imageLoad(SSSR_RESOLVE, pixel); 
+    vec4 currentColor       = imageLoad(SSSR_RESOLVE, pixel);
     if(currentColor.w < 0)
     {
         screenColor += currentColor.xyz;

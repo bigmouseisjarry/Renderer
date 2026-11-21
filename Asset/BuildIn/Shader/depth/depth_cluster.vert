@@ -14,8 +14,9 @@ void main()
 
     mat4 model          = FetchModel(objectID);
     uint index          = FetchIndex(objectID, indexOffset);
-    vec4 pos            = FetchPos(objectID, index);
-    vec2 texCoord       = FetchTexCoord(objectID, index);    
+    uint vertex         = FetchVertex(objectID);
+    vec4 pos            = FetchVertexPos(vertex, index);
+    vec2 texCoord       = FetchVertexTexCoord(vertex, index);
 
     OUT_TEXCOORD        = texCoord;
     OUT_ID              = objectID;

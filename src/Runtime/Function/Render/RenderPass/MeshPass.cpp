@@ -278,7 +278,7 @@ void MeshPassProcessor::OnBuildDrawCommands(uint32_t pipelineIndex, RHIGraphicsP
                 .vertexCount = geometry.indexCount,
                 .instanceCount = 1,                     // TODO 使用同一个顶点和索引缓冲的还能进一步合并？
                 .firstVertex = 0,                       // 间接绘制里这样的多个indirect command 有多大的开销？
-                .firstInstance = geometry.objectID
+                .firstInstance = geometry.objectID      // 这里改成vertexID确实可以直接做到，但是缺少材质
             });
             meshCount++;
         }

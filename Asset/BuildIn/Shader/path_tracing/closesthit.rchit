@@ -62,28 +62,23 @@ void main()
 
     mat4 model          = FetchModel(objectID);
     uvec3 index         = FetchTriangleIndex(objectID, triangleID, barycentrics);
-    vec4 pos            = FetchTrianglePos(objectID, index, barycentrics);
-    vec3 worldNormal    = FetchWorldNormal(FetchTriangleNormal(objectID, index, barycentrics), model);
-    vec4 worldTangent   = FetchWorldTangent(FetchTriangleTangent(objectID, index, barycentrics), model);
-    vec3 color          = FetchTriangleColor(objectID, index, barycentrics); 
-    vec2 texCoord       = FetchTriangleTexCoord(objectID, index, barycentrics);    
+    uint vertex         = FetchVertex(objectID);
+    vec4 pos            = FetchTrianglePos(vertex, index, barycentrics);
+    vec3 worldNormal    = FetchWorldNormal(FetchTriangleNormal(vertex, index, barycentrics), model);
+    vec4 worldTangent   = FetchWorldTangent(FetchTriangleTangent(vertex, index, barycentrics), model);
+    vec3 color          = FetchTriangleColor(vertex, index, barycentrics);
+    vec2 texCoord       = FetchTriangleTexCoord(vertex, index, barycentrics);
     vec4 worldPos       = model * pos; 
 
-	Material material   = FetchMaterial(objectID);
-    vec4 albedo         = FetchAlbedo(material, texCoord);
-    vec3 emission       = FetchEmission(material);
-    vec3 normal         = FetchNormal(material, texCoord, worldNormal, worldTangent);
-    float roughness     = FetchRoughness(material, texCoord);
-    float metallic      = FetchMetallic(material, texCoord);
-
-    if(material.useVertexColor != 0)
-        albedo.xyz *= color.xyz;
+    // 刀②2e：材质采集收编GetSurfaceInfo（第五副本退役；bake=false与旧路径一致，
+    // 增量=AO贴图修正/tangent真值——aniso翻开关前无读者）
+    SurfaceInfo S = GetSurfaceInfo(objectID, texCoord, worldPos.xyz, worldNormal, worldTangent, color, false, -gl_WorldRayDirectionEXT);
 
     // 光照参数计算 //////////////////////////////////
     
-    float a2        = pow(roughness, 4) ;                       //粗糙度4次方
+    float a2        = pow(S.roughness, 4) ;                       //粗糙度4次方
 
-	vec3 N          = normalize(normal);                        //法线
+	vec3 N          = normalize(S.normal);                        //法线
 	vec3 V          = normalize(-gl_WorldRayDirectionEXT);	    //视线，此处是递归的出射方向
     float NoV       = saturate(dot(N, V)); 
 
@@ -122,9 +117,9 @@ void main()
         float NoL = saturate(dot(N, L));      
         vec3 radiance = vec3(1.0f) * NoL; 
         
-        BRDFData data = ResolveBRDF(albedo.xyz, roughness, metallic, N, V, L);
-        vec3 f_r = data.diffuse + data.specular;
-        if(SETTING.diffuseOnly > 0) f_r = data.diffuse;
+        // 刀②2e：PBS宏参入口（分量宏不折NoL手动补；FULLY自带NoL；增量=AO修正）
+        vec3 f_r = PBS(PBS_FULLY, S, L, vec3(1.0f), V);
+        if(SETTING.diffuseOnly > 0) f_r = PBS(PBS_DIFFUSE, S, L, vec3(1.0f), V) * NoL;
 
         throughput += f_r * radiance;
 
@@ -133,27 +128,14 @@ void main()
 
     // 直接光照 //////////////////////////////////   
     // NEE
-    vec3 lightColor = vec3(0.0f);
+    // 刀②2e：单灯抽奖NEE退役→全灯循环PBS（SolveDirectLightingPBS，bias=0与旧口径同；
+    // 离线参考本就该全评：无彩票方差、无1/pdf权重，收敛更快）
+    vec3 lightColor = SolveDirectLightingPBS(S, worldPos.xyz, V, 0.0f);
     {
-        float lightSamplePdf = 1.0f / (LIGHTS.lightSetting.pointLightCnt + LIGHTS.lightSetting.directionalLightCnt);  // 局部灯块+方向灯块总计数目(L+D), 直接均匀采样吧；
-
-        if(RandFloat(RAY_PAYLOAD.rand) <= lightSamplePdf)
-        {
-            lightColor +=   DirectionalLighting(albedo.xyz, roughness, metallic, worldPos, N, V) *
-                            RtDirectionalShadow(worldPos, 0.0f) / 
-                            lightSamplePdf;
-        }
-        else
-        {
-            uint lightID = LIGHTS.lightSetting.directionalLightCnt + uint(round(RandFloat(RAY_PAYLOAD.rand) * float(LIGHTS.lightSetting.pointLightCnt - 1u)));	// 真紧凑局部灯块[D,D+L)密集抽样（L==0时pdf=1恒走方向光分支，此处不可达）
-            lightColor +=   PointLighting(albedo.xyz, roughness, metallic, worldPos, N, V, lightID) *
-                            RtPointShadow(lightID, worldPos) /
-                            lightSamplePdf;                       // 需要考虑pdf
-        }     
     }
 
     // 自发光 //////////////////////////////////
-    lightColor += emission;
+    lightColor += S.emission;
 
     if(NoV <= 0) lightColor = vec3(0.0f);   // trace到背面了
 

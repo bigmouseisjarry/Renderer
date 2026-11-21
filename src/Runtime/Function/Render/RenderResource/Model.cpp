@@ -317,7 +317,7 @@ void Model::ProcessNode(aiNode* node, const aiScene* scene, std::vector<aiMesh*>
         aiMesh* mesh = scene->mMeshes[node->mMeshes[i]];
         
         processMeshes.push_back(mesh);
-        submeshes.emplace_back();
+        submeshes.emplace_back();       // aiNode下面的每一个aiMesh
         submeshes.back().transform = newTransform;
         submeshes.back().scale = Math::GetScale(newTransform);
     }
@@ -526,7 +526,6 @@ void Model::ProcessMesh(aiMesh* mesh, const aiScene* scene, int index)
     // 处理mesh名称
     submesh->name = std::string(mesh->mName.C_Str());
 
-    // 这里的优化缓存为什么注释掉了？是有问题还是觉得没有什么性能提升？
     // 顶点缓存优化
     // MeshOptimizor::OptimizeMesh(submesh);
 

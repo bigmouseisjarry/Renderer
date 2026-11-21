@@ -9,7 +9,6 @@
 #include "Function/Render/RenderPass/DepthPass.h"
 #include "Function/Render/RenderPass/DepthPyramidPass.h"
 #include "Function/Render/RenderPass/ClipmapPass.h"
-#include "Function/Render/RenderPass/DDGIPass.h"
 #include "Function/Render/RenderPass/GBufferPass.h"
 #include "Function/Render/RenderPass/GBufferThinPass.h"
 #include "Function/Render/RenderPass/SurfaceCachePass.h"
@@ -23,7 +22,6 @@
 #include "Function/Render/RenderPass/NRDPass.h"
 #include "Function/Render/RenderPass/ForwardPass.h"
 #include "Function/Render/RenderPass/ClipmapVisualizePass.h"
-#include "Function/Render/RenderPass/DDGIVisualizePass.h"
 #include "Function/Render/RenderPass/BloomPass.h"
 #include "Function/Render/RenderPass/FXAAPass.h"
 #include "Function/Render/RenderPass/TAAPass.h"
@@ -153,7 +151,6 @@ void RenderSystem::InitPasses()
     passes[DEPTH_PASS]                          = meshPasses[MESH_DEPTH_PASS];
     passes[DEPTH_PYRAMID_PASS]                  = std::make_shared<DepthPyramidPass>();         // 0.3
     passes[CLIPMAP_PASS]                        = nullptr;
-    passes[DDGI_PASS]                           = nullptr;
     passes[G_BUFFER_PASS]                       = meshPasses[MESH_G_BUFFER_PASS];
     passes[G_BUFFER_THIN_PASS]                  = meshPasses[MESH_G_BUFFER_THIN_PASS];
     passes[SURFACE_CACHE_PASS]                  = nullptr;
@@ -167,7 +164,6 @@ void RenderSystem::InitPasses()
     passes[VOLUMETIRC_FOG_PASS]                 = std::make_shared<VolumetricFogPass>();
     passes[FORWARD_PASS]                        = meshPasses[MESH_FORWARD_PASS];
     passes[CLIPMAP_VISUALIZE_PASS]              = nullptr;
-    passes[DDGI_VISUALIZE_PASS]                 = nullptr;
     passes[TRANSPARENT_PASS]                    = nullptr;
     passes[PATH_TRACING_PASS]                   = nullptr;
     passes[RAY_TRACING_BASE_PASS]               = nullptr;
@@ -186,14 +182,12 @@ void RenderSystem::InitPasses()
 
 #if ENABLE_RAY_TRACING
     passes[CLIPMAP_PASS]                    = std::make_shared<ClipmapPass>();
-    passes[DDGI_PASS]                       = std::make_shared<DDGIPass>();
     passes[SURFACE_CACHE_PASS]              = std::make_shared<SurfaceCachePass>();         //
     passes[RESTIR_DI_PASS]                  = std::make_shared<ReSTIRDIPass>();
     passes[RESTIR_GI_PASS]                  = std::make_shared<ReSTIRGIPass>();             // 0.6
     passes[SVGF_PASS]                       = std::make_shared<SVGFPass>();
     passes[NRD_PASS]                        = std::make_shared<NRDPass>();                  // 0.7
     passes[CLIPMAP_VISUALIZE_PASS]          = std::make_shared<ClipmapVisualizePass>();
-    passes[DDGI_VISUALIZE_PASS]             = std::make_shared<DDGIVisualizePass>();
     passes[PATH_TRACING_PASS]               = std::make_shared<PathTracingPass>();
     passes[RAY_TRACING_BASE_PASS]           = std::make_shared<RayTracingBasePass>();
 

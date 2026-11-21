@@ -3,7 +3,7 @@
 
 #include "include/common.glsl"
 
-layout(push_constant) uniform TAASetting 
+layout(push_constant) uniform TAASetting
 {
     int enable;
     int sharpen;
@@ -11,8 +11,8 @@ layout(push_constant) uniform TAASetting
     int showVelocity;
     int showReprojectionVaild;
     float velocityFactor;
-    float blendFactor;
-    
+    float blendFactor;     
+
 } SETTING;
 
 // vec3 find_closest_fragment_3x3(vec2 uv, vec2 texSize, sampler2D depth)
@@ -52,77 +52,189 @@ layout(push_constant) uniform TAASetting
 #define THREAD_SIZE_X 16
 #define THREAD_SIZE_Y 16
 #define THREAD_SIZE_Z 1
-layout (local_size_x = THREAD_SIZE_X, 
-		local_size_y = THREAD_SIZE_Y, 
+layout (local_size_x = THREAD_SIZE_X,
+		local_size_y = THREAD_SIZE_Y,
 		local_size_z = THREAD_SIZE_Z) in;
-void main() 
-{	
-    ivec2 pixel     = ivec2(gl_GlobalInvocationID.xy);
-    vec2 uv         = ScreenPixToUV(pixel); 
 
-    float blend     = SETTING.blendFactor;
+// ============================================================================
+// 刀D临时函数仓（官方NRD-Sample v4.17.1一比一翻译，2026-11-12；收尾时再定迁址）
+// ============================================================================
+
+// ---- 官方Shared.hlsli:408 BicubicFilterNoCorners（十字5-tap + sum能量归一）----
+// sharpness: 0=退化为双线性 / 0.5=Catmull-Rom / 0.66=官方TAA值（负瓣加深=内置锐化抗时域软化）
+// 核心trick：硬件双线性当"免费2-tap加权平均器"——w1/w2藏进采样坐标tc2=center+w2/(w1+w2)，
+//            4-tap行→3等效位置；砍掉负瓣乘积的4角→十字5点
+// ★域适配（唯一偏离官方处）：官方history纹理即tonemap域存储；我们的Stable HDR=HDR域存储
+//   （Bloom/SSSR金字塔消费），故每个tap先ToneMap再进权重——插值核等价工作在tonemap域
+//   （非线性域必须"先转换后加权"，反过来会破坏加权和结构）
+vec4 BicubicFilterNoCorners(texture2D tex, sampler samp, vec2 samplePos, vec2 invResourceSize, float sharpness)
+{
+    vec2 centerPos = floor(samplePos - 0.5) + 0.5;
+    vec2 f  = clamp(samplePos - centerPos, 0.0, 1.0);
+    vec2 f2 = f * f;
+    vec2 f3 = f * f2;
+    vec2 w0 = -sharpness * f3 + 2.0 * sharpness * f2 - sharpness * f;
+    vec2 w1 = (2.0 - sharpness) * f3 - (3.0 - sharpness) * f2 + 1.0;
+    vec2 w2 = -(2.0 - sharpness) * f3 + (3.0 - 2.0 * sharpness) * f2 + sharpness * f;
+    vec2 w3 = sharpness * f3 - sharpness * f2;
+    vec2 wl2 = w1 + w2;
+    vec2 tc2 = invResourceSize * (centerPos + w2 / max(wl2, vec2(1.0e-6)));
+    vec2 tc0 = invResourceSize * (centerPos - 1.0);
+    vec2 tc3 = invResourceSize * (centerPos + 2.0);
+
+    // 十字5-tap：上/左/中/右/下（官方:423-441；组合sampler构造器必须在采样调用点=point of use）
+    float w = wl2.x * w0.y;
+    vec4 t = textureLod(sampler2D(tex, samp), vec2(tc2.x, tc0.y), 0.0);
+    vec3 color = ToneMap(max(t.rgb, vec3(0.0))) * w;
+    float alpha = t.a * w;
+    float sum = w;
+
+    w = w0.x * wl2.y;
+    t = textureLod(sampler2D(tex, samp), vec2(tc0.x, tc2.y), 0.0);
+    color += ToneMap(max(t.rgb, vec3(0.0))) * w;
+    alpha += t.a * w;
+    sum += w;
+
+    w = wl2.x * wl2.y;
+    t = textureLod(sampler2D(tex, samp), vec2(tc2.x, tc2.y), 0.0);
+    color += ToneMap(max(t.rgb, vec3(0.0))) * w;
+    alpha += t.a * w;
+    sum += w;
+
+    w = w3.x * wl2.y;
+    t = textureLod(sampler2D(tex, samp), vec2(tc3.x, tc2.y), 0.0);
+    color += ToneMap(max(t.rgb, vec3(0.0))) * w;
+    alpha += t.a * w;
+    sum += w;
+
+    w = wl2.x * w3.y;
+    t = textureLod(sampler2D(tex, samp), vec2(tc2.x, tc3.y), 0.0);
+    color += ToneMap(max(t.rgb, vec3(0.0))) * w;
+    alpha += t.a * w;
+    sum += w;
+
+    return vec4(color / sum, alpha / sum);   // 截断角点权重的能量补偿（官方:443；alpha随行就市同归一）
+}
+
+// ---- 官方ml.hlsli:882 RgbToXyz（sRGB-D65 Bruce Lindbloom矩阵，三行dot避列主序坑）----
+// Y行(0.2126,0.7152,0.0722)即BT.709亮度系数——XYZ空间的Y分量按定义就是亮度
+vec3 RgbToXyz(vec3 rgb)
+{
+    return vec3(dot(rgb, vec3(0.4123907992659595, 0.3575843393838780, 0.1804807884018343)),
+                dot(rgb, vec3(0.2126390058715104, 0.7151686787677559, 0.0721923153607337)),
+                dot(rgb, vec3(0.0193308187155918, 0.1191947797946259, 0.9505321522496608)));
+}
+
+// ---- 官方Taa.cs.hlsl:44 XyzToLab（D65白点归一+标准f(t)分段立方根）----
+// L=116·f(Y)−16在线性段的展开(903.3·Y)与官方显式双分支逐位等价（116×7.787=903.3）
+vec3 XyzToLab(vec3 xyz)
+{
+    vec3 t = xyz / vec3(95.0489, 100.0, 108.884);
+    t = mix(7.787 * t + 16.0 / 116.0, pow(t, vec3(1.0 / 3.0)), step(vec3(0.008856), t));
+
+    return vec3(116.0 * t.y - 16.0,
+                500.0 * (t.x - t.y),
+                200.0 * (t.y - t.z));
+}
+
+// ---- 官方ml.hlsli:1084 ClampAabb（射线-AABB缩放：保误差方向只截长度）----
+vec3 ClampAabb(vec3 m1, vec3 sigma, vec3 color)
+{
+    vec3 d = color - m1;
+    vec3 ts = abs(sigma / (d + 0.0001));
+    float t = min(min(ts.x, ts.y), ts.z);
+
+    return m1 + d * clamp(t, 0.0, 1.0);
+}
+
+#define TAA_SIGMA_SCALE         2.0     // 官方Shared.hlsli:147（"allow nano ghosting"——宽盒换采纳率）
+#define TAA_HISTORY_SHARPNESS   0.66    // 官方Shared.hlsli:146（"sharper was 0.5"）
+#define TAA_JND                 2.3     // Lab空间刚可察觉阈值（官方Taa.cs.hlsl:148）
+
+void main()
+{
+    ivec2 pixel     = ivec2(gl_GlobalInvocationID.xy);
+    vec2 uv         = ScreenPixToUV(pixel);
 
     vec4 reprojection   = texelFetch(TAA_REPROJECTION_RESULT, pixel, 0);
     vec2 prevUV         = reprojection.xy;
     bool valid          = prevUV.x > 0.0f ? true : false;
 
-    //重投影
-    // if(SETTING.reprojectionOnly > 0)
-    // {
-    //     vec3 worldPos       = DepthToWorld(uv).xyz;                                             //本帧的世界空间坐标（假定物体不动，也就是前一帧的）
-    //     vec4 prevClipPos    = CAMERA.prevProj * CAMERA.prevView * vec4(worldPos, 1.0f);         //前帧的裁剪空间坐标
-    //     prevUV              = (prevClipPos.xy / prevClipPos.w) * 0.5 + vec2(0.5);               //前帧的UV
-    //     valid 			    = any(lessThan(prevUV, vec2(0.0f))) || any(greaterThan(prevUV, vec2(1.0f))) ? false : true;
+    // 邻域统计（官方:79-115：tonemap域RGB；3×3分支权重w=exp(-|offset/2-1|²)，中心1/边0.78/角0.61）
+    AdjacentTex3 currentAdj = TextureAdj3(CURRENT_COLOR, pixel);
+    vec3 currColor          = currentAdj.color[1][1];
 
-    //     // float prevDepth     = Linear01Depth(prevClipPos.z / prevClipPos.w, CAMERA.near_far[0], CAMERA.near_far[1]);
-    //     // float currDepth     = Linear01Depth(fetchDepth(uv), CAMERA.near_far[0], CAMERA.near_far[1]);
-    //     // float deltaDepth    = abs(prevDepth - currDepth);
-    // }
+    vec3 m1 = vec3(0.0f);
+    vec3 m2 = vec3(0.0f);
+    float statSum = 0.0f;
+    for(int j = 0; j < 3; j++)
+    {
+        for(int i = 0; i < 3; i++)
+        {
+            vec3 c = ToneMap(max(currentAdj.color[j][i], vec3(0.0f)));
+            vec2 o = (vec2(i, j) - 1.0f) * 0.5f;
+            float w = exp(-dot(o, o));
 
-    if(!valid)  blend = 1.0f;
+            m1 += c * w;
+            m2 += c * c * w;
+            statSum += w;
+        }
+    }
+    m1 /= statSum;
+    m2 /= statSum;
+    vec3 sigma = sqrt(abs(m2 - m1 * m1)) * TAA_SIGMA_SCALE;
 
-    // 3x3
-    AdjacentTex3 currentAdj     = TextureAdj3(CURRENT_COLOR, pixel);
-    vec3 currColor              = currentAdj.color[1][1];
+    // 锐化（我们自有资产保留；官方无此项。YCoCg域5点十字，官方统计已在上面RGB域做完）
     RGBtoYCoCg(currentAdj);
-
-    vec3 historyColor           = RGBtoYCoCg(texture(sampler2D(HISTORY_COLOR, SAMPLER[0]), prevUV).xyz);
-    historyColor                = YCoCgtoRGB(ClampedColor(historyColor, currentAdj));
-
-    //锐化
-    if (SETTING.enable > 0 &&
+    if(SETTING.enable > 0 &&
         SETTING.sharpen > 0)
     {
         vec3 sum = vec3(0.0);
 
-        sum += -1.0 *   currentAdj.color[0][1];
-        sum += -1.0 *   currentAdj.color[1][0];
-        sum += 5.0 *    currentAdj.color[1][1];
-        sum += -1.0 *   currentAdj.color[1][2];
-        sum += -1.0 *   currentAdj.color[2][1];
+        sum += -1.0f * currentAdj.color[0][1];
+        sum += -1.0f * currentAdj.color[1][0];
+        sum +=  5.0f * currentAdj.color[1][1];
+        sum += -1.0f * currentAdj.color[1][2];
+        sum += -1.0f * currentAdj.color[2][1];
 
         currColor = max(YCoCgtoRGB(sum), vec3(0.0f));
     }
 
-    //色调映射
-    //防亮像素主导
-    historyColor        = ToneMap(max(historyColor, 0.0f));
-    currColor           = ToneMap(max(currColor, 0.0f));
+    // input（官方Preload的ApplyTonemap对位）
+    vec3 inputColor = ToneMap(max(currColor, vec3(0.0f)));
 
-    vec3 finalColor     = Lerp(historyColor, currColor, blend);
-    currColor           = InverseToneMap(currColor);
-    historyColor        = InverseToneMap(historyColor);
-    finalColor          = InverseToneMap(finalColor);
+    // history：bicubic十字5-tap（官方:122-125，替换旧bilinear）
+    vec2 historySize   = vec2(textureSize(HISTORY_COLOR, 0));
+    vec2 prevPixelPos  = clamp(prevUV, 0.0f, 1.0f) * historySize;
+    vec4 history4      = BicubicFilterNoCorners(HISTORY_COLOR, SAMPLER[0], prevPixelPos,
+                                                1.0f / historySize, TAA_HISTORY_SHARPNESS);
+    vec3 historyColor  = max(history4.rgb, vec3(0.0f));      // 官方:125 "yes, not saturate"——只截负不截上界
 
+    // mixRate机器（官方:131-154）
+    float mixRate = clamp(history4.a, 0.0f, 1.0f);   // 上帧存回的alpha（我们旧版写死1.0）
+    mixRate /= 1.0f + mixRate;                       // 递推：扰动后1→1/2→1/3→…=统计学1/n温升
+
+    if(!valid) mixRate = 1.0f;                       // disocclusion闸（官方出屏闸1+我们valid语义）
+
+    // σ盒钳制 + JND收敛加速（官方:140-151）
+    vec3 clampedHistory = ClampAabb(m1, sigma, historyColor);
+    vec3 labDiff = XyzToLab(RgbToXyz(clampedHistory)) - XyzToLab(RgbToXyz(historyColor));
+    mixRate = clamp(mixRate + length(labDiff) / (TAA_JND * 3.0f), 0.0f, 1.0f);
+
+    // 最终混合（官方:159：blendFactor复用为gTAA最低混合地板语义）
+    vec3 finalColor = mix(clampedHistory, inputColor, max(mixRate, SETTING.blendFactor));
+
+    // 出域+输出（架构差异：官方TAA在链尾直出tonemap域；我们的Stable HDR被Bloom/SSSR金字塔
+    // 消费→InverseToneMap回HDR域。mixRate存alpha供下帧递推——alpha是纯数学量无域问题）
     vec4 outColor = vec4(0.0f);
     if(SETTING.enable > 0)
     {
-        outColor.xyz       = finalColor;
-        outColor.a         = 1.0f;
+        outColor.xyz       = InverseToneMap(finalColor);
+        outColor.a         = mixRate;
     }
     else
     {
-        outColor.xyz       = currColor;
+        outColor.xyz       = currColor;    // TAA关=未锐化原样（HDR域，与旧版语义一致）
         outColor.a         = 1.0f;
     }
 
@@ -139,15 +251,15 @@ void main()
 
         if(SETTING.sharpen > 0) // clamp之后的结果
         {
-            if(valid)       outColor = vec4(historyColor, 1.0f);     
-            //if(pixelValid)  outColor = vec4(historyColor, 1.0f);     
+            if(valid)       outColor = vec4(InverseToneMap(clampedHistory), 1.0f);
+            //if(pixelValid)  outColor = vec4(InverseToneMap(clampedHistory), 1.0f);
             else            outColor = vec4(0.0f, 0.0f, 0.0f, 1.0f);
         }
         else {                  // 无clamp结果
             vec3 reprojectionColor   = texture(sampler2D(HISTORY_COLOR, SAMPLER[0]), prevUV).xyz;
-            if(valid)       outColor = vec4(reprojectionColor, 1.0f);   
-            //vec3 reprojectionColor   = texelFetch(HISTORY_COLOR, prevPixel, 0).xyz;
-            //if(pixelValid)  outColor = vec4(reprojectionColor, 1.0f);   
+            if(valid)       outColor = vec4(reprojectionColor, 1.0f);
+            //vec3 reprojectionColor = texelFetch(HISTORY_COLOR, prevPixel, 0).xyz;
+            //if(pixelValid)  outColor = vec4(reprojectionColor, 1.0f);
             else            outColor = vec4(0.0f, 0.0f, 0.0f, 1.0f);
         }
     }
@@ -158,4 +270,3 @@ void main()
     imageStore(TAA_OUT_COLOR, pixel, outColor);
     // imageStore(HISTORY_OUT)已删：OUT_COLOR即本帧稳态（持久槽直写）
 }
-

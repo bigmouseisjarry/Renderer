@@ -67,7 +67,7 @@ void SVGFPass::Init()
     });
 }   
 
-void SVGFPass::Build(RDGBuilder& builder) 
+void SVGFPass::Build(RDGBuilder& builder)
 {
     if( IsEnabled() &&
         (EngineContext::Render()->IsPassEnabled(RESTIR_DI_PASS) ||
@@ -83,8 +83,25 @@ void SVGFPass::Build(RDGBuilder& builder)
         RDGTextureHandle normal          = builder.GetTexture("G-Buffer Normal/Roughness");
         RDGTextureHandle historyNormal   = builder.GetTexture("History G-Buffer Normal/Roughness");
         //RDGTextureHandle reprojectionOut = builder.GetTexture("Reprojection Out");
-        RDGTextureHandle inColor        = builder.GetTexture("ReSTIR Diffuse Color");
-        RDGTextureHandle outColor      = builder.GetTexture("Noisy HDR Color");
+        // 命名流程刀：入=GI漫反射噪声通道；出=GI漫反射降噪通道（合并由GI Merge统一做）
+        RDGTextureHandle inColor = builder.GetOrCreateTexture("GI Diffuse Noisy HDR")
+            .Exetent({windowExtent.width, windowExtent.height, 1})
+            .Format(EngineContext::Render()->GetHdrColorFormat())
+            .ArrayLayers(1)
+            .MipLevels(1)
+            .MemoryUsage(MEMORY_USAGE_GPU_ONLY)
+            .AllowReadWrite()
+            .AllowRenderTarget()
+            .Finish();
+        RDGTextureHandle outColor = builder.GetOrCreateTexture("GI Diffuse Denoised HDR")
+            .Exetent({windowExtent.width, windowExtent.height, 1})
+            .Format(EngineContext::Render()->GetHdrColorFormat())
+            .ArrayLayers(1)
+            .MipLevels(1)
+            .MemoryUsage(MEMORY_USAGE_GPU_ONLY)
+            .AllowReadWrite()
+            .AllowRenderTarget()
+            .Finish();
 
         // 稳态均=SRV：末位触碰者是最后一轮Wavelet的Read（color的copy发生在首轮后、moments的copy更早）
         RDGTextureHandle historyMoments = builder.CreateTexture("SVGF History Moments/History Length")

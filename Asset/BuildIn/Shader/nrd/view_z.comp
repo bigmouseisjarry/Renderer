@@ -17,7 +17,7 @@ layout(push_constant) uniform NRDSetting
     float motionVectorScaleX;
     float motionVectorScaleY;
     float motionVectorScaleZ;
-    uint side;               // view_z用：0=双边打包(legacy), 1=仅specular, 2=仅diffuse
+    uint side;               // view_z用：0=双边打包(legacy), 1=仅specular, 2=仅diffuse, 3=仅viewZ+normal（SIGMA，双辐射打包全跳）
 } SETTING;
 
 	
@@ -52,7 +52,7 @@ void main()
             demod = diffuse;
     }
 
-    if(SETTING.side != 1)     // diffuse侧（0/2）：REBLUR打包
+    if(SETTING.side != 1 && SETTING.side != 3)     // diffuse侧（0/2）：REBLUR打包
     {
         vec4 diffuseHitDist = imageLoad(DI_DIFFUSE_COLOR, pixel);
         if(SETTING.demodulate > 0 && RGBtoLuminance(demod) > 1e-3)
@@ -62,7 +62,7 @@ void main()
         vec4 diffuseNormHitDist = REBLUR_FrontEnd_PackRadianceAndNormHitDist(diffuseHitDist.xyz, normHitDist, true);
         imageStore(DI_DIFFUSE_COLOR, pixel, diffuseNormHitDist);
     }
-    if(SETTING.side != 2)     // specular侧（0/1）：RELAX打包
+    if(SETTING.side != 2 && SETTING.side != 3)     // specular侧（0/1）：RELAX打包
     {
         vec4 specularHitDist = imageLoad(DI_SPECULAR_COLOR, pixel);
         if(SETTING.demodulate > 0 && RGBtoLuminance(demod) > 1e-3)

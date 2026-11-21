@@ -21,15 +21,13 @@ void main()
 
     MeshCardInfo card   = MESH_CARDS.slot[SETTING.meshCardID];
 
-
-
     vec4 position   = FetchVertexPos(SETTING.vertexID, indexOffset);
     position.xyz    *= card.scale;
     vec3 normal     = FetchVertexNormal(SETTING.vertexID, indexOffset);
     vec2 texCoord   = FetchVertexTexCoord(SETTING.vertexID, indexOffset);
     vec3 color      = FetchVertexColor(SETTING.vertexID, indexOffset);
 
-    VIS_OUT_COLOR           = color;
+    VIS_OUT_COLOR       = color;
     OUT_TEXCOORD        = texCoord;
     OUT_NORMAL          = normal;
     OUT_ID              = objectID;

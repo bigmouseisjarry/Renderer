@@ -32,11 +32,10 @@ void main()
 {
     ivec2 pixel     = ivec2(gl_GlobalInvocationID.xy);
 
-    vec4 specularHitDist = vec4(0.0f);
-    if(SETTING.restirEnabled != 0)
-        specularHitDist = imageLoad(DI_SPECULAR_COLOR, pixel);
-
-    specularHitDist += imageLoad(SSSR_RESOLVE, pixel);
+    // ★问题1终案：旧形态"restirEnabled时读旧值+叠加"=无界累加器（此前靠restir_gi lighting的
+    // specular零存每帧清零兜底，该store随specular砍刀删除后累加器裸奔=移动体拖尾不衰减）。
+    // 纯覆盖收编清零职责——SSSR反射即本纹理的全部信号（restir族无其他specular写者）
+    vec4 specularHitDist = imageLoad(SSSR_RESOLVE, pixel);
 
     imageStore(DI_SPECULAR_COLOR, pixel, specularHitDist);
 }

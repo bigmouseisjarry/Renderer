@@ -11,8 +11,7 @@ void SSSRPass::Init()
 
     computeShader[0] = Shader(EngineContext::File()->ShaderPath() + "sssr/stochastic_ssr_trace.comp.spv", SHADER_FREQUENCY_COMPUTE);
     computeShader[1] = Shader(EngineContext::File()->ShaderPath() + "sssr/stochastic_ssr_resolve.comp.spv", SHADER_FREQUENCY_COMPUTE);
-    computeShader[2] = Shader(EngineContext::File()->ShaderPath() + "sssr/stochastic_ssr_filter.comp.spv", SHADER_FREQUENCY_COMPUTE);
-    computeShader[3] = Shader(EngineContext::File()->ShaderPath() + "sssr/stochastic_ssr_combine.comp.spv", SHADER_FREQUENCY_COMPUTE);
+    computeShader[2] = Shader(EngineContext::File()->ShaderPath() + "sssr/stochastic_ssr_combine.comp.spv", SHADER_FREQUENCY_COMPUTE);
 
     RHIRootSignatureInfo rootSignatureInfo = {};
     rootSignatureInfo.AddEntry(EngineContext::RenderResource()->GetPerFrameRootSignature()->GetInfo())
@@ -23,33 +22,21 @@ void SSSRPass::Init()
 
     RHIComputePipelineInfo pipelineInfo     = {};
     pipelineInfo.rootSignature              = rootSignature;
-    for(int i = 0; i < 4; i++)
+    for(int i = 0; i < 3; i++)
     {
         pipelineInfo.computeShader              = computeShader[i].shader;
         computePipeline[i]   = backend->CreateComputePipeline(pipelineInfo);
     }
-
-
-
-
-    Extent2D extent = EngineContext::Render()->GetWindowsExtent();
-
-    historyColorTex = std::make_shared<Texture>( 
-        TEXTURE_TYPE_2D, 
-        EngineContext::Render()->GetHdrColorFormat(),
-        Extent3D(extent.width, extent.height, 1),
-        1, 1);  
-}   
+}
 
 void SSSRPass::Build(RDGBuilder& builder) 
 {
-    if( IsEnabled() && 
-        //!EngineContext::Render()->IsPassEnabled(RESTIR_DI_PASS) &&
-        !EngineContext::Render()->IsPassEnabled(RAY_TRACING_BASE_PASS) && 
+    if( IsEnabled() &&
+        EngineContext::Render()->IsPassEnabled(NRD_PASS) &&     // filter时域fallback退役后SSSR整链依赖NRD（RELAX+copy_sssr）——NRD关则本pass不装配
+        !EngineContext::Render()->IsPassEnabled(RAY_TRACING_BASE_PASS) &&
         !EngineContext::Render()->IsPassEnabled(PATH_TRACING_PASS))
     {
         Extent2D windowExtent = EngineContext::Render()->GetWindowsExtent();
-        // Extent2D windowExtent = HALF_SIZE_SSSR ? EngineContext::Render()->GetHalfWindowsExtent() : windowExtent;
 
         RDGTextureHandle sssrHit = builder.CreateTexture("SSSR Hit Result")
             .Exetent({windowExtent.width, windowExtent.height, 1})
@@ -69,15 +56,6 @@ void SSSRPass::Build(RDGBuilder& builder)
             .AllowReadWrite()
             .Finish();
 
-        RDGTextureHandle sssrPDF = builder.CreateTexture("SSSR PDF")
-            .Exetent({windowExtent.width, windowExtent.height, 1})
-            .Format(EngineContext::Render()->GetHdrColorFormat())
-            .ArrayLayers(1)
-            .MipLevels(1)
-            .MemoryUsage(MEMORY_USAGE_GPU_ONLY)
-            .AllowReadWrite()
-            .Finish();
-
         RDGTextureHandle sssrResolve = builder.CreateTexture("SSSR Resolve")
             .Exetent({windowExtent.width, windowExtent.height, 1})
             .Format(EngineContext::Render()->GetHdrColorFormat())
@@ -87,12 +65,7 @@ void SSSRPass::Build(RDGBuilder& builder)
             .AllowReadWrite()
             .Finish();
 
-        // 稳态=UAV：末位触碰者是Filter/Resolve对history的ReadWrite（无收敛边，动态记载）
-        RDGTextureHandle sssrHistory = builder.CreateTexture("SSSR History")
-            .Import(historyColorTex->texture)
-            .Finish();
-
-        RDGTextureHandle outColor = builder.GetTexture("Noisy HDR Color");
+        // filter退役随删：SSSR History（时域累积图）/GI Specular Noisy（filter输出位，NRD侧copy_sssr自建）/reprojection句柄
 
         RDGTextureHandle lastFrameColor = builder.GetOrCreateTexture("Stable HDR Color History")
             .Import(EngineContext::RenderResource()->GetStableHDRColorTexture(1))     // 上一帧最终颜色（语义槽1）；与TAAPass同纹理同稳态
@@ -107,13 +80,8 @@ void SSSRPass::Build(RDGBuilder& builder)
             .AllowReadWrite()
             .Finish();
 
-        RDGTextureHandle brdfLut = builder.GetTexture("BRDF LUT");
-
-        RDGTextureHandle reprojectionOut = builder.GetTexture("Reprojection Out");
-
         RDGTextureHandle diffuse        = builder.GetTexture("G-Buffer Diffuse/Metallic");
         RDGTextureHandle normal         = builder.GetTexture("G-Buffer Normal/Roughness");
-        RDGTextureHandle emission       = builder.GetTexture("G-Buffer Emission");
         RDGTextureHandle specularF0     = builder.GetTexture("G-Buffer Specular F0/Roughness");
 
         // 帧首即生成上帧颜色mip（copy源为持久import纹理，无帧内生产者依赖）
@@ -137,13 +105,7 @@ void SSSRPass::Build(RDGBuilder& builder)
             .ReadWrite(2, SET2_BINDING_SSSR_HIT_RESULT, 0, sssrHit)
             .Read(2, SET2_BINDING_HISTORY_DEPTH_PYRAMID, 0, builder.GetTexture("Depth Min"))
             .Read(2, SET2_BINDING_HISTORY_DEPTH_PYRAMID, 1, builder.GetTexture("Depth Max"), VIEW_TYPE_2D, {})
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 0, builder.GetTexture("Surface Cache Diffuse/Metallic"))
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 1, builder.GetTexture("Surface Cache Normal/Roughness"), VIEW_TYPE_2D, {})
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 2, builder.GetTexture("Surface Cache Emission"), VIEW_TYPE_2D, {})
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 3, builder.GetTexture("Surface Cache Lighting"), VIEW_TYPE_2D, {})
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 4, builder.GetTexture("Surface Cache Depth"), VIEW_TYPE_2D, {})
             .ReadWrite(2, SET2_BINDING_SSSR_HIT_COLOR, 0, sssrColor)
-            .ReadWrite(2, SET2_BINDING_SSSR_PDF, 0, sssrPDF)
             .Read(2, SET2_BINDING_SSSR_IN_COLOR_PYRAMID, 0, inColorPyramid)
             .Read(2, SET2_BINDING_GBUFFER_DIFFUSE_METALLIC, 0, diffuse)
             .Read(2, SET2_BINDING_GBUFFER_NORMAL_ROUGHNESS, 0, normal)
@@ -169,13 +131,12 @@ void SSSRPass::Build(RDGBuilder& builder)
             .AddFlag(RDGPassFlags::ForceGraphicsQueue)
             .RootSignature(rootSignature)
             .Shaders({computeShader[1].shader})           
-            .Read(2, SET2_BINDING_HISTORY_DEPTH, 0, builder.GetTexture("Depth"))     
+            .Read(2, SET2_BINDING_HISTORY_DEPTH, 0, builder.GetTexture("Depth"))
             .ReadWrite(2, SET2_BINDING_SSSR_HIT_RESULT, 0, sssrHit)
             .ReadWrite(2, SET2_BINDING_SSSR_HIT_COLOR, 0, sssrColor)
-            .ReadWrite(2, SET2_BINDING_SSSR_PDF, 0, sssrPDF)
             .ReadWrite(2, SET2_BINDING_SSSR_RESOLVE, 0, sssrResolve)
-            .Read(2, SET2_BINDING_SSSR_IN_COLOR_PYRAMID, 0, inColorPyramid)
-            .Read(2, SET2_BINDING_BRDF_LUT, 0, brdfLut)
+            // 金字塔绑定随mode0采样点退役而拆；BRDF_LUT随split-sum预积分回退而回绑
+            .Read(2, SET2_BINDING_BRDF_LUT, 0, builder.GetTexture("BRDF LUT"))
             .Read(2, SET2_BINDING_GBUFFER_DIFFUSE_METALLIC, 0, diffuse)
             .Read(2, SET2_BINDING_GBUFFER_NORMAL_ROUGHNESS, 0, normal)
             .Read(2, SET2_BINDING_GBUFFER_SPECULAR_F0_ROUGHNESS, 0, specularF0)
@@ -193,52 +154,25 @@ void SSSRPass::Build(RDGBuilder& builder)
             })
             .Finish();
 
-        if(!EngineContext::Render()->IsPassEnabled(NRD_PASS))    // 有NRD就不在这里做filer和合并了
-        {
-            RDGComputePassHandle pass2 = builder.CreateComputePass(GetName() + " Filter")
-                .RootSignature(rootSignature)
-                .Shaders({computeShader[2].shader})           
-                .ReadWrite(2, SET2_BINDING_SSSR_HIT_RESULT, 0, sssrHit)
-                .ReadWrite(2, SET2_BINDING_SSSR_RESOLVE, 0, sssrResolve)
-                .ReadWrite(2, SET2_BINDING_SSSR_HISTORY, 0, sssrHistory)
-                .ReadWrite(2, SET2_BINDING_OUT_COLOR, 0, outColor)
-                .Read(2, SET2_BINDING_SSSR_REPROJECTION_RESULT, 0, reprojectionOut)      
-                .Execute([&](RDGPassContext context) {       
 
-                    RHICommandListRef command = context.command; 
-                    command->SetComputePipeline(computePipeline[2]);
-                    command->BindDescriptorSet(EngineContext::RenderResource()->GetPerFrameDescriptorSet(), 0);
-                    command->BindDescriptorSet(EngineContext::RenderResource()->GetPoolDescriptorSet(), 1);  
-                    command->BindDescriptorSet(context.descriptors[2], 2);
-                    command->BindDescriptorSet(context.descriptors[2], 2); 
-                    command->PushConstants(&setting, sizeof(SSSRSetting), SHADER_FREQUENCY_COMPUTE);
-                    command->Dispatch(  Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().width, 16), 
-                                        Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().height, 16), 
-                                        1);
-                })
-                .Finish();
-        }
-        else 
-        {
-            RDGComputePassHandle pass3 = builder.CreateComputePass(GetName() + " Combine")
-                .RootSignature(rootSignature)
-                .Shaders({computeShader[3].shader})           
-                .ReadWrite(2, SET2_BINDING_SSSR_RESOLVE, 0, sssrResolve)
-                .ReadWrite(2, SET2_BINDING_OUT_COLOR, 0, outColor)
-                .Execute([&](RDGPassContext context) {       
-
-                    RHICommandListRef command = context.command; 
-                    command->SetComputePipeline(computePipeline[3]);
-                    command->BindDescriptorSet(EngineContext::RenderResource()->GetPerFrameDescriptorSet(), 0);
-                    command->BindDescriptorSet(EngineContext::RenderResource()->GetPoolDescriptorSet(), 1);
-                    command->BindDescriptorSet(context.descriptors[2], 2);
-                    command->BindDescriptorSet(context.descriptors[2], 2);
-                    command->PushConstants(&setting, sizeof(SSSRSetting), SHADER_FREQUENCY_COMPUTE);
-                    command->Dispatch(  Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().width, 16), 
-                                        Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().height, 16), 
-                                        1);
-                })
-                .Finish();
-        }
+         RDGTextureHandle diNoisy = builder.GetTexture("DI Noisy HDR Color");
+        
+         builder.CreateComputePass(GetName() + " Combine")
+             .RootSignature(rootSignature)
+             .Shaders({computeShader[2].shader})
+             .ReadWrite(2, SET2_BINDING_SSSR_RESOLVE, 0, sssrResolve)
+             .ReadWrite(2, SET2_BINDING_OUT_COLOR, 0, diNoisy)
+             .Execute([&](RDGPassContext context) {
+                 RHICommandListRef command = context.command;
+                 command->SetComputePipeline(computePipeline[2]);
+                 command->BindDescriptorSet(EngineContext::RenderResource()->GetPerFrameDescriptorSet(), 0);
+                 command->BindDescriptorSet(EngineContext::RenderResource()->GetPoolDescriptorSet(), 1);
+                 command->BindDescriptorSet(context.descriptors[2], 2);
+                 command->PushConstants(&setting, sizeof(SSSRSetting), SHADER_FREQUENCY_COMPUTE);
+                 command->Dispatch(  Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().width, 16),
+                                     Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().height, 16),
+                                     1);
+             })
+             .Finish();
     }
 }

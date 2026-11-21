@@ -109,15 +109,7 @@ layout(set = 2, binding = SET2_BINDING_FINAL_COLOR, rgba16f)      uniform image2
 layout(set = 2, binding = SET2_BINDING_DI_DIFFUSE_COLOR, rgba16f) uniform image2D DI_DIFFUSE_COLOR;
 layout(set = 2, binding = SET2_BINDING_DI_SPECULAR_COLOR, rgba16f) uniform image2D DI_SPECULAR_COLOR;
 
-// ===== DDGI域 31-37 ================================================================================
-
-layout(set = 2, binding = SET2_BINDING_DDGI_TRACE_ALBEDO_METALLIC, rgba8)       uniform image2D TRACE_ALBEDO_METALLIC;      // rgb=原始反照率，a=metallic
-layout(set = 2, binding = SET2_BINDING_DDGI_TRACE_NORMAL_ROUGHNESS, rgba8_snorm) uniform image2D TRACE_NORMAL_ROUGHNESS;    // rgb=世界法线，a=roughness
-layout(set = 2, binding = SET2_BINDING_DDGI_TRACE_EMISSION, rgba16f)           uniform image2D TRACE_EMISSION;            // 线性自发光
-layout(set = 2, binding = SET2_BINDING_DDGI_TRACE_POSITION, rgba16f)           uniform image2D TRACE_DIRECTION_DIST;      // rgb=光线方向，a=命中距离
-layout(set = 2, binding = SET2_BINDING_DDGI_RADIANCE, rgba16f)                 uniform image2D DDGI_RADIANCE;
-layout(set = 2, binding = SET2_BINDING_DDGI_IRRADIANCE, rgba16f)               uniform image2D DDGI_IRRADIANCE;
-layout(set = 2, binding = SET2_BINDING_DDGI_DEPTH, rg16f)                      uniform image2D DDGI_DEPTH;
+// ===== DDGI域 31-37 已退役（刀③；VOLUME_LIGHT_*数组保留=VolumeLight数据面休眠设施） =====
 
 // ===== 后处理通用域 38-44（通用IO=角色槽：槽共享、资源按边逐pass换绑）=============================
 
@@ -174,15 +166,25 @@ layout(set = 2, binding = SET2_BINDING_RESTIR_GI_RESULT_RESERVOIRS) buffer resti
 layout(set = 2, binding = SET2_BINDING_GI_DIFFUSE_COLOR, rgba16f)  uniform image2D GI_DIFFUSE_LIGHT;
 layout(set = 2, binding = SET2_BINDING_GI_SPECULAR_COLOR, rgba16f) uniform image2D GI_SPECULAR_LIGHT;
 
+// ===== 太阳直射SIGMA域 104-106 ============================================================================
+// "Sun Direct Noisy HDR"(b104写侧)：R=penumbra噪声影（0=lit，>0=挡+半影宽，NRD.hlsli:841口径；NRD
+// gIn_Penumbra=Texture2D<float>读.x，故penumbra必须占R）/ GBA=不带影太阳直射（Merge取.gba）
+// 写者=deferred_lighting_sun(sigmaPath=1)；b105/106=Merge读侧（applySunShadow=0时哑元绑定不读）
+
+layout(set = 2, binding = SET2_BINDING_SUN_DIRECT_COLOR, rgba16f) uniform image2D SUN_DIRECT_COLOR;
+layout(set = 2, binding = SET2_BINDING_SUN_DIRECT_TEX)   uniform texture2D SUN_DIRECT_TEX;
+layout(set = 2, binding = SET2_BINDING_SUN_SHADOW_DENOISED) uniform texture2D SUN_SHADOW_DENOISED;
+layout(set = 2, binding = SET2_BINDING_SUN_TRANSLUCENCY, rgba8) uniform image2D SUN_TRANSLUCENCY;   // 107 变体刀：lit旗标+透射色
+
 // ===== SSSR域 57-63 ================================================================================
 
 layout(set = 2, binding = SET2_BINDING_SSSR_HIT_RESULT, rgba16f)  uniform image2D SSSR_HIT_RESULT;     // trace到的命中信息
 layout(set = 2, binding = SET2_BINDING_SSSR_HIT_COLOR, rgba16f)   uniform image2D SSSR_HIT_COLOR;      // trace到的radiance
-layout(set = 2, binding = SET2_BINDING_SSSR_PDF, rgba16f)         uniform image2D SSSR_PDF;            // trace到的pdf
+layout(set = 2, binding = SET2_BINDING_SSSR_PDF, rgba16f)         uniform image2D SSSR_PDF;            // 已退役（pdf打包进SSSR_HIT_RESULT.w，2026-11-10）；声明保留配池RS全量布局
 layout(set = 2, binding = SET2_BINDING_SSSR_RESOLVE, rgba16f)     uniform image2D SSSR_RESOLVE;        // resolve结果
-layout(set = 2, binding = SET2_BINDING_SSSR_HISTORY, rgba16f)     uniform image2D SSSR_HISTORY;        // 历史帧
+layout(set = 2, binding = SET2_BINDING_SSSR_HISTORY, rgba16f)     uniform image2D SSSR_HISTORY;        // 已退役（filter时域fallback删除，2026-11-10）；声明保留配池RS全量布局
 layout(set = 2, binding = SET2_BINDING_SSSR_IN_COLOR_PYRAMID)     uniform texture2D IN_COLOR_PYRAMID;
-layout(set = 2, binding = SET2_BINDING_SSSR_REPROJECTION_RESULT)  uniform texture2D SSSR_REPROJECTION_RESULT;
+layout(set = 2, binding = SET2_BINDING_SSSR_REPROJECTION_RESULT)  uniform texture2D SSSR_REPROJECTION_RESULT;   // 已退役（filter专用，随filter删除）；声明保留配池RS全量布局
 
 // ===== SVGF域 64-68（IN/OUT并入通用38/39，G-Buffer读并入20/21）====================================
 

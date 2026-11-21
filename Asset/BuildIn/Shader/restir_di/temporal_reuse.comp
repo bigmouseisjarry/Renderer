@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_ray_tracing : enable
+#extension GL_EXT_samplerless_texture_functions : enable
 #extension GL_ARB_separate_shader_objects : enable
 #extension GL_GOOGLE_include_directive : enable
 
@@ -30,6 +31,7 @@ void main()
     vec3 F0         = gbffer6.rgb;
     vec4 worldPos   = DepthToWorld(uv);
 	float depth 	= FetchDepthTex(pixel);
+    SurfaceInfo S   = FetchRestirDISurface(pixel);    // 刀②2c：权威DecodeGBuffer
 
 	// 点光源采样，创建新Reservoir //////////////////////////////////
 
@@ -54,9 +56,7 @@ void main()
 		uint lightID = LIGHTS.lightSetting.directionalLightCnt + uint(round(RAND * float(LIGHTS.lightSetting.pointLightCnt - 1u)));	// 抽样选取点光源及其选择概率，直接用均匀分布了
 		float lightSampleProb = (1.0f / LIGHTS.lightSetting.pointLightCnt);
 
-		float pHat = EvaluatePHat(
-			lightID, worldPos.xyz, normal,
-			diffuse, roughness, F0, specF);
+		float pHat = EvaluatePHat(lightID, S, worldPos.xyz);
 
 		AddSampleToDIReservoir(res, lightID, pHat, lightSampleProb, randState);
 	}
@@ -78,9 +78,8 @@ void main()
 			{
 				prevRes.numStreamSamples = min(prevRes.numStreamSamples, RESTIR_DI_SETTING.temporalSampleCountMultiplier * res.numStreamSamples);	// 需要设置一个累计采样数的上限
 
-				float newPHat = EvaluatePHat(								// 时域复用下的可见性测试使用的是阴影贴图
-						prevRes.sampl.lightID, worldPos.xyz, normal,		// 空域用的光追
-						diffuse, roughness, F0, specF);
+				float newPHat = EvaluatePHat(	// 时域复用下的可见性测试使用的是阴影贴图
+						prevRes.sampl.lightID, S, worldPos.xyz);			// 空域用的光追
 				CombineDIReservoirs(res, prevRes, newPHat, randState);
 			}
 		}
@@ -89,7 +88,7 @@ void main()
 	// 刀二2a₂：空reservoir（INVALID哨兵）不得直读slot——0xFFFFFFFF下标是越界读（旧约定lightID=0读slot[0]方向光位无害）
 	if (RESTIR_DI_SETTING.visibilityReuse != 0 && res.sampl.lightID != LIGHT_ID_INVALID)
 	{
-		bool shadowed = RayQueryVisibility(worldPos.xyz, LIGHTS.slot[res.sampl.lightID].position_range.xyz, GLOBAL_SETTING.rayTracingOffset);
+		bool shadowed = RayQueryVisibility(worldPos.xyz, LIGHTS.slot[res.sampl.lightID].position_range.xyz, GLOBAL_SETTING.rayTracingOffset, 0xFF);
 		if (shadowed) 
 		{
 			CleanDIReservoir(res);		

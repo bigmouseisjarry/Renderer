@@ -84,30 +84,6 @@ float BNDSample(uint pixelI, uint pixelJ, uint sampleIndex, uint sampleDimension
 #define BNDSTATE(px) uvec4 bndState = uvec4(uvec2(px), GLOBAL_SETTING.totalTicks, 0u)
 #define SAMPLE (BNDSample(bndState.x, bndState.y, bndState.z, bndState.w++))
 
-// ---- 1.3 STBN/IGN蓝噪声旋转角（表=set1 b9，NRD供64帧轮转；11-04加载已改UNORM——原SRGB伽马解码扭曲分布的在册bug修毕；当前零调用者，数据已就绪待消费）----
-float StbnSample(ivec2 pixel, int channel) {
-	return texture(sampler2D(STBN[GLOBAL_SETTING.totalTicks % 64u], SAMPLER[4]), vec2(pixel) / 128.0)[channel];
-}
-
-float StbnRotation(ivec2 pixel) {
-	return StbnSample(pixel, 0) * 6.2831853;
-}
-
-float IGNRotation(ivec2 pixel) {
-	return fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y)) * 6.28318530 + GLOBAL_SETTING.totalTicks * GOLDEN_ANGLE;
-}
-
-// ---- 1.4 Vogel圆盘 ----
-vec2 VogeLDisk(float i, float rotation, float sampleCountSqrt)
-{
-    float r = sqrt(i + 0.5) / sampleCountSqrt;
-    float theta = i * GOLDEN_ANGLE + rotation;
-    return vec2(cos(theta), sin(theta)) * r;
-}
-
-// =====================================================================================
-// 二、低差异序列（原monte_carlo.glsl，UE Private/MonteCarlo.ush）
-// =====================================================================================
 
 float RadicalInverse(uint bits)
 {
@@ -137,10 +113,6 @@ vec2 Hammersley(uint i, uint N)
 // 	float E2 = float( ( bitfieldReverse(Index) >> 16 ) ^ Random.y ) * (1.0 / 65536.0);
 // 	return vec2( E1, E2 );
 // }
-
-// =====================================================================================
-// 三、分布函数（原monte_carlo.glsl，UE Private/MonteCarlo.ush）
-// =====================================================================================
 
 // 切线空间转换/////////////////////////////////////////////////////////////////////
 
@@ -255,6 +227,14 @@ vec2 UniformSampleDisk( vec2 E )
 {
 	float Theta = 2 * PI * E.x;
 	float Radius = sqrt( E.y );
+	return Radius * vec2( cos( Theta ), sin( Theta ) );
+}
+
+// 半径参数均匀、面积不均匀（中心密度≈3×边缘）：按面积PDF=1/(2·PI·r)，r=E.y处密度∝1/r
+vec2 NonUniformSampleDisk( vec2 E )
+{
+	float Theta = 2 * PI * E.x;
+	float Radius = E.y;
 	return Radius * vec2( cos( Theta ), sin( Theta ) );
 }
 

@@ -160,7 +160,7 @@ void RenderSurfaceCacheManager::UpdateSurfaceCache()
     perFrameTask.directLightingDispatches.clear();
 
     if( !EngineContext::Render()->IsPassEnabled(RESTIR_GI_PASS) &&
-        !EngineContext::Render()->IsPassEnabled(SSSR_PASS) &&  
+        !EngineContext::Render()->IsPassEnabled(SSSR_PASS) &&
         !EngineContext::Render()->IsPassEnabled(RAY_TRACING_BASE_PASS))
         return; // 更新的CPU侧开销很大(没优化)，渲染没用上就不更新了
 

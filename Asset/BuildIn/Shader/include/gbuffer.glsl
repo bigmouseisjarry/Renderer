@@ -3,12 +3,12 @@
 
 #include "math.glsl"
 #include "types.glsl"
-#include "pbs.glsl"
 
-// G-Buffer一文件（对位HRP GBuffer.hlsl）：通道打包coders + Encode2GBuffer/DecodeGBuffer双函数
-// + GetSurfaceInfo材质采集（对位HRP光栅版，三调用点=opaque写/thin写/forward直通，只差产物去哪）。
-// encode/decode/采集同居=布局与参数化唯一权威点；传参形态=值形式（vec4实参，调用侧内联texelFetch；
-// 不需要的槽显式传vec4(0.0f)/0.0f，GLSL无null纹理故以此表达"不用"）。
+// G-Buffer一文件（对位HRP GBuffer.hlsl）：通道打包coders + Encode2GBuffer/DecodeGBuffer双函数。
+// encode/decode同居=布局唯一权威点；三源教义的A屏源=DecodeGBuffer（B真值源GetSurfaceInfo已迁
+// set1.glsl=Fetch*家族之家；C载荷源=trace侧payload直读）——2026-11-06材质采集迁出，本文件纯屏幕编解码。
+// 传参形态=值形式（vec4实参，调用侧内联texelFetch；不需要的槽显式传vec4(0.0f)/0.0f，
+// GLSL无null纹理故以此表达"不用"）。
 // velocity/objectId是pass机械量非材质打包，不在encode/decode之列。
 
 // 法线：八面体 + 每轴12bit定点位拼进 RGB（24bit），A通道整个腾给 specF/AO
@@ -93,54 +93,5 @@ SurfaceInfo DecodeGBuffer(vec4 diffuseTransparent, vec4 normalSpecF, vec4 emissi
     return info;
 }
 
-// ———— GetSurfaceInfo（对位HRP光栅版材质采集：一个函数，调用点只差产物去哪）————
-// 吸收三份手搓Fetch块的公共体：材质贴图采样+useVertexColor+金属度拆分+（thin/forward）写入期虹彩烘焙。
-// 留在调用侧：alphaClip discard与clusterInspect（pass机械量）。
-// bakeIridescence：thin/forward传true=按当时视角烘焙薄膜F0并置specF（且仅当材质iridescence!=0，非虹彩薄材质走正常Schlick）；
-// opaque传false（拆分定案：不透明路无薄膜）。S.iridescence（运行时求值通道）光栅档恒0，RT直构档将来启用。
-// diffuse约定：albedo*(1-m)，不乘HRP的0.96。
-SurfaceInfo GetSurfaceInfo(uint objectID, vec2 texCoord, vec3 worldPos, vec3 normal, vec4 tangent, vec3 vColor, bool bakeIridescence)
-{
-    Material material = FetchMaterial(objectID);
-    vec4 albedo = FetchAlbedo(material, texCoord);
-
-    if(material.useVertexColor != 0)
-        albedo.xyz *= vColor;
-
-    float metallic = FetchMetallic(material, texCoord);
-
-    SurfaceInfo S;
-    S.diffuse     = albedo.xyz * (1.0f - metallic);
-    S.transparent = 1.0f - albedo.a;
-    S.normal      = FetchNormal(material, texCoord, normal, tangent);
-    S.gnormal     = normalize(normal);
-    S.emission    = FetchEmission(material);            // TODO 自发光强度除法的历史悬案随采集收编
-    S.ao          = FetchAO(material, texCoord);
-    S.roughness   = FetchRoughness(material, texCoord);
-    S.F0          = mix(vec3(0.04f), albedo.xyz, metallic);
-    S.ior         = material.ior;
-    S.index2      = material.index2;
-    S.dinc        = material.dinc;
-    S.specF       = 0.0f;
-
-    if(bakeIridescence && material.iridescence != 0)
-    {
-        // 薄膜干涉F0：按当时视角烘焙（视角冻结是已知近似，SSR/RT镜面读到冻结色）
-        vec3 V = normalize(CAMERA.pos.xyz - worldPos);
-        float cosTheta1 = clamp(dot(S.normal, V), 0.0, 1.0);
-        float cosTheta2 = sqrt(max(0.0, 1.0 - (1.0 - cosTheta1 * cosTheta1) / max(1e-7, material.ior * material.ior)));
-        S.F0 = IridescenceFresnel(cosTheta1, cosTheta2, material.ior, material.index2, metallic, material.dinc);
-        S.specF = 1.0f;
-    }
-
-    // 全量预留：RT直构档才有生产者
-    S.tangent     = vec3(0.0f);
-    S.aniso       = 0.0f;
-    S.iridescence = 0.0f;
-    S.clearCoat   = 0.0f;
-    S.sheen       = 0.0f;
-    S.Ld          = 0.0f;
-    return S;
-}
 
 #endif

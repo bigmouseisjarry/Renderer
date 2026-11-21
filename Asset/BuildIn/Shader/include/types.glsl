@@ -73,16 +73,7 @@ struct VertexStream
     uint _padding;
 };
 
-struct Vertex
-{
-    vec4 pos;
-    vec3 normal;
-    vec4 tangent;
-    vec3 color;
-    vec2 texCoord;
-};
-
-struct Material 
+struct Material
 {
     float roughness;
     float metallic;
@@ -375,9 +366,9 @@ struct GIReservoir
 {
     HitSample sampl;
 
-    float pHat;                 // 当前命中点的重要性采样权重（outRadiance的luminance）
-    float sumWeights;           // 已处理的(pHat / proposalPdf)权重和
-    float w;                    // SIR PDF的倒数
+    float lum;                   // 目标分布p̂=luminance(outRadiance)
+    float sumWeights;           // 已处理的(lum / proposalPdf)权重和
+    float _padding3;            // 补齐float（原contributionWeight退役：Ŵ≡sumWeights/(lum·M)消费点就地算；空域z修正的M/z折进sumWeights）
     uint numStreamSamples;      // 已处理的采样总数 M
 };
 
@@ -413,7 +404,6 @@ struct RestirGISetting
     float spatialNormalThreshold;
     float spatialRadius;
 
-    float surfaceCacheFactor;
 
     uint combineMode;
     uint visibilityReuse;
@@ -422,6 +412,7 @@ struct RestirGISetting
     uint unbias;
     uint enableSkybox;
     uint showRadiance;
+    // 刀③退役：surfaceCacheFactor（cache查表路径）与hitShadingMode（A/B开关）——NEE为唯一形态
 };
 
 struct SurfaceCacheLightingDispatch

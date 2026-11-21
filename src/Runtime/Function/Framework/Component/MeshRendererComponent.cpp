@@ -207,9 +207,7 @@ void MeshRendererComponent::CollectAccelerationStructureInstance(std::vector<RHI
         {
             RHIAccelerationStructureInstanceInfo info = {};
             info.instanceIndex = objectIDs[i];
-            // mask下放submesh材质驱动：bit0=场景/GI可见恒置；bit1=shadow caster按材质（flags默认CULL_DISABLE，见结构体）
-            info.mask = RHI_INSTANCE_MASK_SCENE |
-                        (materials[i]->CastShadow() ? RHI_INSTANCE_MASK_SHADOW_CASTER : 0);
+            info.mask = RHI_INSTANCE_MASK_SCENE | (materials[i]->CastShadow() ? RHI_INSTANCE_MASK_SHADOW_CASTER : 0);
             info.shaderBindingTableOffset = 0;
             info.blas = submesh.blas;
             Math::Mat3x4(currentModels[i], &info.transform[0][0]);

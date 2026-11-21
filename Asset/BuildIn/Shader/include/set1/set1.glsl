@@ -7,6 +7,7 @@
 #include "../math.glsl"
 #include "../intersection.glsl"     // types.glsl的BoundingSphere/BoundingBox在此（L0伞序）
 #include "../types.glsl"
+#include "../pbs.glsl"              // GetSurfaceInfo虹彩烘焙依赖IridescenceFresnel（pbs纯数学无环；guard挡伞内重复包含）
 #if(ENABLE_RAY_TRACING != 0)
 #extension GL_EXT_ray_tracing : enable
 #extension GL_EXT_ray_query : enable
@@ -145,45 +146,9 @@ uint FetchIndex(in uint objectID, in uint offset)
     return index;
 }
 
-Vertex FetchVertex(in uint vertexID, in uint index)
+uint FetchVertex(in uint objectID)
 {
-    Vertex vert;
-    vert.pos = vec4(0.0f);
-    vert.normal = vec3(0.0f);
-    vert.tangent = vec4(0.0f);
-    vert.color = vec3(0.0f);
-    vert.texCoord = vec2(0.0f);
-
-    if(vertexID == 0) return vert;
-    VertexStream vertexStream = VERTICES.slot[vertexID];
-
-    if(vertexStream.positionID > 0)
-        vert.pos = vec4(POSITIONS[vertexStream.positionID].position[3 * index], 
-                        POSITIONS[vertexStream.positionID].position[3 * index + 1], 
-                        POSITIONS[vertexStream.positionID].position[3 * index + 2],
-                        1.0f);
-
-    if(vertexStream.normalID > 0)
-        vert.normal = vec3( NORMALS[vertexStream.normalID].normal[3 * index], 
-                            NORMALS[vertexStream.normalID].normal[3 * index + 1], 
-                            NORMALS[vertexStream.normalID].normal[3 * index + 2]);  
-
-    if(vertexStream.tangentID > 0)
-        vert.tangent = vec4(TANGENTS[vertexStream.tangentID].tangent[4 * index], 
-                            TANGENTS[vertexStream.tangentID].tangent[4 * index + 1], 
-                            TANGENTS[vertexStream.tangentID].tangent[4 * index + 2],
-                            TANGENTS[vertexStream.tangentID].tangent[4 * index + 3]);   
-
-    if(vertexStream.colorID > 0)
-        vert.color = vec3(  COLORS[vertexStream.colorID].color[3 * index], 
-                            COLORS[vertexStream.colorID].color[3 * index + 1],
-                            COLORS[vertexStream.colorID].color[3 * index + 2]);
-
-    if(vertexStream.texCoordID > 0)       
-        vert.texCoord = vec2(   TEXCOORDS[vertexStream.texCoordID].texCoord[2 * index], 
-                                TEXCOORDS[vertexStream.texCoordID].texCoord[2 * index + 1]);                 
-    
-    return vert;
+    return OBJECTS.slot[objectID].vertexID;
 }
 
 vec4 FetchVertexPos(in uint vertexID, in uint index)
@@ -273,24 +238,6 @@ vec4 FetchVertexBoneWeight(in uint vertexID, in uint index)
                 BONEWEIGHTS[boneWeightID].boneWeight[4 * index + 3]);   
 }
 
-vec4 FetchPos(in uint objectID, in uint index)
-{
-    uint vertexID = OBJECTS.slot[objectID].vertexID;
-    return FetchVertexPos(vertexID, index);
-}
-
-vec3 FetchNormal(in uint objectID, in uint index)
-{
-    uint vertexID = OBJECTS.slot[objectID].vertexID;
-    return FetchVertexNormal(vertexID, index);
-}
-
-vec4 FetchTangent(in uint objectID, in uint index)
-{
-    uint vertexID = OBJECTS.slot[objectID].vertexID;
-    return FetchVertexTangent(vertexID, index);
-}
-
 vec3 FetchWorldNormal(in vec3 normal, in mat4 model)
 {
     mat3 tbnModel = mat3(model);
@@ -301,30 +248,6 @@ vec4 FetchWorldTangent(in vec4 tangent, in mat4 model)
 {
     mat3 tbnModel = mat3(model);
     return vec4(normalize(tbnModel * tangent.xyz), tangent.w);
-}
-
-vec2 FetchTexCoord(in uint objectID, in uint index)
-{
-    uint vertexID = OBJECTS.slot[objectID].vertexID;
-    return FetchVertexTexCoord(vertexID, index);
-}
-
-vec3 FetchColor(in uint objectID, in uint index)
-{
-    uint vertexID = OBJECTS.slot[objectID].vertexID;
-    return FetchVertexColor(vertexID, index);
-}
-
-uvec4 FetchBoneIndex(in uint objectID, in uint index)
-{
-    uint vertexID = OBJECTS.slot[objectID].vertexID;
-    return FetchVertexBoneIndex(vertexID, index);  
-}
-
-vec4 FetchBoneWeight(in uint objectID, in uint index)
-{
-    uint vertexID = OBJECTS.slot[objectID].vertexID;
-    return FetchVertexBoneWeight(vertexID, index); 
 }
 
 //光追顶点数据////////////////////////////////////////////////////////////////////////////
@@ -338,48 +261,48 @@ uvec3 FetchTriangleIndex(in uint objectID, in uint triangleID, in vec3 barycentr
 					INDICES[indexID].index[triangleID * 3 + 2]);
 }
 
-vec4 FetchTrianglePos(in uint objectID, in uvec3 triangleIndex, in vec3 barycentrics)
+vec4 FetchTrianglePos(in uint vertexID, in uvec3 triangleIndex, in vec3 barycentrics)
 {
     return BarycentricsInterpolation(
-		FetchPos(objectID, triangleIndex[0]),
-		FetchPos(objectID, triangleIndex[1]),
-		FetchPos(objectID, triangleIndex[2]),
+		FetchVertexPos(vertexID, triangleIndex[0]),
+		FetchVertexPos(vertexID, triangleIndex[1]),
+		FetchVertexPos(vertexID, triangleIndex[2]),
 		barycentrics);
 }
 
-vec3 FetchTriangleNormal(in uint objectID, in uvec3 triangleIndex, in vec3 barycentrics)
+vec3 FetchTriangleNormal(in uint vertexID, in uvec3 triangleIndex, in vec3 barycentrics)
 {
     return normalize(BarycentricsInterpolation(
-		FetchNormal(objectID, triangleIndex[0]),
-		FetchNormal(objectID, triangleIndex[1]),
-		FetchNormal(objectID, triangleIndex[2]),
+		FetchVertexNormal(vertexID, triangleIndex[0]),
+		FetchVertexNormal(vertexID, triangleIndex[1]),
+		FetchVertexNormal(vertexID, triangleIndex[2]),
 		barycentrics));
 }
 
-vec4 FetchTriangleTangent(in uint objectID, in uvec3 triangleIndex, in vec3 barycentrics)
+vec4 FetchTriangleTangent(in uint vertexID, in uvec3 triangleIndex, in vec3 barycentrics)
 {
     return BarycentricsInterpolation(
-		FetchTangent(objectID, triangleIndex[0]),
-		FetchTangent(objectID, triangleIndex[1]),
-		FetchTangent(objectID, triangleIndex[2]),
+		FetchVertexTangent(vertexID, triangleIndex[0]),
+		FetchVertexTangent(vertexID, triangleIndex[1]),
+		FetchVertexTangent(vertexID, triangleIndex[2]),
 		barycentrics);
 }
 
-vec2 FetchTriangleTexCoord(in uint objectID, in uvec3 triangleIndex, in vec3 barycentrics)
+vec2 FetchTriangleTexCoord(in uint vertexID, in uvec3 triangleIndex, in vec3 barycentrics)
 {
     return BarycentricsInterpolation(
-		FetchTexCoord(objectID, triangleIndex[0]),
-		FetchTexCoord(objectID, triangleIndex[1]),
-		FetchTexCoord(objectID, triangleIndex[2]),
+		FetchVertexTexCoord(vertexID, triangleIndex[0]),
+		FetchVertexTexCoord(vertexID, triangleIndex[1]),
+		FetchVertexTexCoord(vertexID, triangleIndex[2]),
 		barycentrics);
 }
 
-vec3 FetchTriangleColor(in uint objectID, in uvec3 triangleIndex, in vec3 barycentrics)
+vec3 FetchTriangleColor(in uint vertexID, in uvec3 triangleIndex, in vec3 barycentrics)
 {
     return BarycentricsInterpolation(
-		FetchColor(objectID, triangleIndex[0]),
-		FetchColor(objectID, triangleIndex[1]),
-		FetchColor(objectID, triangleIndex[2]),
+		FetchVertexColor(vertexID, triangleIndex[0]),
+		FetchVertexColor(vertexID, triangleIndex[1]),
+		FetchVertexColor(vertexID, triangleIndex[2]),
 		barycentrics);
 }
 
@@ -548,12 +471,74 @@ vec4 FetchSpecular(in Material material, in vec2 coord) {
     else return vec4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
+// ———— GetSurfaceInfo（B真值源=材质域族长；2026-11-06自gbuffer.glsl迁入，Fetch*家族之冠）————
+// 三源教义：A屏源=gbuffer.glsl DecodeGBuffer（B的屏幕有损投影）；B真值=此处（顶点/命中处直构，唯一真值，
+// 顾客=光栅三写opaque/thin/forward+query命中RayQueryHitSurface+PT rchit命中）；C载荷源=trace侧payload
+// 字段直读（未来PT薄壳刀，扁平载全量SurfaceInfo）。
+// 吸收三份手搓Fetch块的公共体：材质贴图采样+useVertexColor+金属度拆分+（thin/forward）写入期虹彩烘焙。
+// 留在调用侧：alphaClip discard与clusterInspect（pass机械量）。
+// bakeIridescence：thin/forward传true=按viewDir视角烘焙薄膜F0并置specF（且仅当材质iridescence!=0，
+// 非虹彩薄材质走正常Schlick）；opaque传false（拆分定案：不透明路无薄膜）。
+// diffuse约定：albedo*(1-m)，不乘HRP的0.96。
+// viewDir（刀①RT直构）：烘焙视角方向——光栅=相机方向，RT直构=入射射线方向；内部normalize
+// （bake=false时无人读，传语义诚实值即可）。
+// 座右铭（未接线生产线登记——桩=诚实的零值，缺什么明着缺，不偷偷近似）：
+//   aniso/clearCoat/sheen/Ld 桩=0：Material无字段→整条生产线未建；启用者=aniso刀(tangent三件套接线)/
+//     clearCoat·sheen刀/次表面pass(配ImportanceSampleRd)。
+//   iridescence(S运行时通道) 桩=0：数据已就位(material.iridescence)但走烘焙双轨(specF=1)；运行时逐光路
+//     求值（pbs.glsl的S.iridescence>0.5分支）等RT镜面刀启用，烘焙轨届时退役。
+//   textureSpecular槽+FetchSpecular+FetchArm：全库零调用者（在册；specular贴图→F0接线是未来启用者）。
+//   emission强度除法历史悬案：TODO随迁（见下方FetchEmission调用处）。
+SurfaceInfo GetSurfaceInfo(uint objectID, vec2 texCoord, vec3 worldPos, vec3 normal, vec4 tangent, vec3 vColor, bool bakeIridescence, vec3 viewDir)
+{
+    Material material = FetchMaterial(objectID);
+    vec4 albedo = FetchAlbedo(material, texCoord);
+
+    if(material.useVertexColor != 0)
+        albedo.xyz *= vColor;
+
+    float metallic = FetchMetallic(material, texCoord);
+
+    SurfaceInfo S;
+    S.diffuse     = albedo.xyz * (1.0f - metallic);
+    S.transparent = 1.0f - albedo.a;
+    S.normal      = FetchNormal(material, texCoord, normal, tangent);
+    S.gnormal     = normalize(normal);
+    S.emission    = FetchEmission(material);            // TODO 自发光强度除法的历史悬案随采集收编
+    S.ao          = FetchAO(material, texCoord);
+    S.roughness   = FetchRoughness(material, texCoord);
+    S.F0          = mix(vec3(0.04f), albedo.xyz, metallic);
+    S.ior         = material.ior;
+    S.index2      = material.index2;
+    S.dinc        = material.dinc;
+    S.specF       = 0.0f;
+
+    if(bakeIridescence && material.iridescence != 0)
+    {
+        // 薄膜干涉F0：按传入视角烘焙（光栅=相机冻结，RT=入射射线冻结；视角冻结是已知近似，SSR/RT镜面读到冻结色）
+        vec3 V = normalize(viewDir);
+        float cosTheta1 = clamp(dot(S.normal, V), 0.0, 1.0);
+        float cosTheta2 = sqrt(max(0.0, 1.0 - (1.0 - cosTheta1 * cosTheta1) / max(1e-7, material.ior * material.ior)));
+        S.F0 = IridescenceFresnel(cosTheta1, cosTheta2, material.ior, material.index2, metallic, material.dinc);
+        S.specF = 1.0f;
+    }
+
+    // 全量预留：RT直构档才有生产者（tangent例外——签名本就携带真值，顺手上车；
+    // aniso开关翻之前无读者；零向量防NaN（bunny类垃圾切线在册））
+    S.tangent     = dot(tangent.xyz, tangent.xyz) > 0.0f ? normalize(tangent.xyz) : vec3(0.0f);
+    S.aniso       = 0.0f;
+    S.iridescence = 0.0f;
+    S.clearCoat   = 0.0f;
+    S.sheen       = 0.0f;
+    S.Ld          = 0.0f;
+    return S;
+}
+
 //默认纹理////////////////////////////////////////////////////////////////////////////
 
 
 #endif
 layout(set = 1, binding = SET1_BINDING_SKYBOX_IBL) uniform textureCube SKYBOX_IBL[2];    // diffuse, specular
-layout(set = 1, binding = SET1_BINDING_STBN) uniform texture2D STBN[64];
 // Sobol-BND组3（Heitz）：sampler.glsl的表；值域[0,255]整数，texelFetch直读，严禁SRGB采样
 layout(set = 1, binding = SET1_BINDING_SOBOL) uniform texture2D SOBOL;                // 256x256 (维度,样本号)
 layout(set = 1, binding = SET1_BINDING_SCRAMBLING_TILE) uniform texture2D SCRAMBLING_TILE;    // 128x1024，3D层按HRP扁平序平铺

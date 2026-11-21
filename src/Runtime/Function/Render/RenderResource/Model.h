@@ -93,7 +93,6 @@ struct SubmeshData
     RHIBottomLevelAccelerationStructureRef blas;
 };
 
-// 目前Model并不提供从程序写入模型文件的功能
 class Model : public Asset, public AssetBinder
 {
 public:

@@ -36,14 +36,7 @@
 #define SET2_BINDING_DI_DIFFUSE_COLOR                   29
 #define SET2_BINDING_DI_SPECULAR_COLOR                  30
 
-// ===== DDGI域 31-37 =====
-#define SET2_BINDING_DDGI_TRACE_ALBEDO_METALLIC         31
-#define SET2_BINDING_DDGI_TRACE_NORMAL_ROUGHNESS        32
-#define SET2_BINDING_DDGI_TRACE_EMISSION                33
-#define SET2_BINDING_DDGI_TRACE_POSITION                34
-#define SET2_BINDING_DDGI_RADIANCE                      35
-#define SET2_BINDING_DDGI_IRRADIANCE                    36
-#define SET2_BINDING_DDGI_DEPTH                         37
+// ===== DDGI域 31-37 已退役（刀③DDGI退役：槽位留空不复用，历史索引作废） =====
 
 // ===== 后处理通用域 38-44（通用IO=角色槽：槽共享、资源按边逐pass换绑）=====
 #define SET2_BINDING_IN_COLOR                           38
@@ -132,5 +125,15 @@
 // ===== ZBin灯剔除域=====
 #define SET2_BINDING_TILE_LIGHTS                      102
 // 槽103（SET2_BINDING_BIN_LIGHT_MASKS）已退役
+
+// ===== 太阳直射SIGMA域 104-107（b-1/b-2刀+107变体刀）=====
+// 104 "Sun Direct Noisy HDR"：R=penumbra噪声影（0=lit，NRD gIn_Penumbra=.x直读）/ GBA=不带影太阳直射
+#define SET2_BINDING_SUN_DIRECT_COLOR                 104
+// 105/106：Merge读侧（哑元绑定惯例）
+#define SET2_BINDING_SUN_DIRECT_TEX                   105
+#define SET2_BINDING_SUN_SHADOW_DENOISED              106
+// 107 "Sun Translucency Noisy"（TRANSLUCENCY变体刀11-12）：x=lit旗标(miss/untraced=1,hit/背光=0，
+// 官方PackTranslucency同构 TraceOpaque:835)/ yzw=透射色（opaque场景恒0）
+#define SET2_BINDING_SUN_TRANSLUCENCY                 107
 
 #endif

@@ -21,11 +21,12 @@ void main()
 
     mat4 model          = FetchModel(objectID);
     uvec3 index         = FetchTriangleIndex(objectID, triangleID, barycentrics);
-    vec4 pos            = FetchTrianglePos(objectID, index, barycentrics);
-    vec3 worldNormal    = FetchWorldNormal(FetchTriangleNormal(objectID, index, barycentrics), model);
-    vec4 worldTangent   = FetchWorldTangent(FetchTriangleTangent(objectID, index, barycentrics), model);
-    vec3 color          = FetchTriangleColor(objectID, index, barycentrics); 
-    vec2 texCoord       = FetchTriangleTexCoord(objectID, index, barycentrics);    
+    uint vertex         = FetchVertex(objectID);
+    vec4 pos            = FetchTrianglePos(vertex, index, barycentrics);
+    vec3 worldNormal    = FetchWorldNormal(FetchTriangleNormal(vertex, index, barycentrics), model);
+    vec4 worldTangent   = FetchWorldTangent(FetchTriangleTangent(vertex, index, barycentrics), model);
+    vec3 color          = FetchTriangleColor(vertex, index, barycentrics);
+    vec2 texCoord       = FetchTriangleTexCoord(vertex, index, barycentrics);
     vec4 worldPos       = model * pos;
 
 

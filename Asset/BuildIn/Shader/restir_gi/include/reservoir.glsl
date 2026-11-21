@@ -1,33 +1,15 @@
 
-bool IsFiniteVec3(vec3 v)
-{
-	return all(lessThan(abs(v), vec3(1e30f)));
-}
-
-bool IsGIReservoirValid(GIReservoir res)
-{
-	return res.w > 0.0f && res.numStreamSamples > 0 && IsFiniteVec3(res.sampl.hitPos);
-}
-
-uint ReservoirIndex(ivec2 pixel)	// 降分辨率像素到reservoir的索引（钳制到范围内——垃圾坐标防越界）
-{
-	ivec2 clamped = clamp(pixel, ivec2(0),
-		ivec2(int(WINDOW_WIDTH / WIDTH_DOWNSAMPLE_RATE) - 1, int(WINDOW_HEIGHT / HEIGHT_DOWNSAMPLE_RATE) - 1));
-	return clamped.y * int(WINDOW_WIDTH / WIDTH_DOWNSAMPLE_RATE) + clamped.x;
-}
-
 void CleanGIReservoir(inout GIReservoir res)
 {
 	res.sampl.hitPos = vec3(0.0f);
 	res.sampl.hitNormal = vec3(0.0f);
 	res.sampl.outRadiance = vec3(0.0f);
-	
-	res.pHat = 0.0f;
+
+	res.lum = 0.0f;
 	res.sumWeights = 0.0f;
-	res.w = 0.0f;
 }
 
-GIReservoir NewGIReservoir() 
+GIReservoir NewGIReservoir()
 {
 	GIReservoir result;
 	CleanGIReservoir(result);
@@ -36,61 +18,44 @@ GIReservoir NewGIReservoir()
 	return result;
 }
 
-void UpdateGIReservoir(
-	inout GIReservoir res, float weight, 
-	in HitSample hitSample,
-	float pHat, 
-	inout Rand rand) 
+void RescaleGIReservoir(inout GIReservoir res, uint sampleNum)
 {
-	res.sumWeights += weight;											// 更新总计权重	
-	if (RandFloat(rand) < (weight / (res.sumWeights + 0.00001))) 		// 按Reservoir更新原则更新样本
-	{										
+	float scaleM = min(1.0f, float(sampleNum) / max(1u, res.numStreamSamples));
+	res.numStreamSamples = min(res.numStreamSamples, sampleNum);
+	res.sumWeights *= scaleM;
+}
+
+void UpdateGIReservoir(inout GIReservoir res, in HitSample hitSample, float lum, float proposalPdf, inout uvec4 bndState)
+{
+	res.numStreamSamples++;					
+
+	// (1/4) * (3/(1/4)),缺少(1/4)
+	float weight = lum / proposalPdf;												// 重要性重采样的权重，pdf/新分布下采样该点的概率
+
+	res.sumWeights += weight;											// 更新总计权重
+	if (SAMPLE < (weight / (res.sumWeights + 0.00001))) 		// 按Reservoir更新原则更新样本（蓝噪声掷硬币）
+	{
 		res.sampl = hitSample;
-		res.pHat = pHat;
+		res.lum = lum;
 	}
+
+	if(res.lum <= 0) CleanGIReservoir(res);
+
 }
 
-void AddSampleToGIReservoir(
-	inout GIReservoir res, 
-	in HitSample hitSample,
-	float pHat, float proposalPdf, 
-	inout Rand rand) 
-{
-	res.numStreamSamples = max(1, res.numStreamSamples + 1);						// 更新已处理采样数
-
-	if(proposalPdf <= 0) return;
-
-	float weight = pHat / proposalPdf;												// 重要性重采样的权重，pdf/新分布下采样该点的概率
-	UpdateGIReservoir(
-		res, weight, 
-		hitSample, 
-		pHat, 
-		rand);
-
-	if(res.pHat <= 0) CleanGIReservoir(res);	
-	else res.w = (1 / res.pHat) * ((res.sumWeights) / (res.numStreamSamples));		// 被积函数对应的权重
-		
-}
-
-// MIS For Proposals：
-// 保持targetPdf不变，使用来自不同proposalPdf的样本，样本权重仍为各自的targetPdf(x) / proposalPdf_i(x), 
-// 在每个proposalPdf分布同域时，合并无偏的
-
-void CombineGIReservoirs(
-	inout GIReservoir self, 
-	GIReservoir other, 
-	float pHat, 
-	inout Rand rand) 
+void UpdateGIReservoir(inout GIReservoir self, GIReservoir other, float lumScale, inout uvec4 bndState)
 {
 	self.numStreamSamples += other.numStreamSamples;
 
-	float weight = pHat * other.w * other.numStreamSamples;	// 将临近reservoir也视作一个（numStreamSamples个）样本：
-	UpdateGIReservoir(														// proposalPdf是临近点的realPdf（SIR PDF）
-		self, weight,													// targetPdf是待合并点的targetPdf
-		other.sampl, 
-		pHat, 
-		rand);
+	float lum = lumScale * other.lum;
+	float weight = lumScale * other.sumWeights;	
 
-	if(self.pHat <= 0) CleanGIReservoir(self);
-	else self.w = (1.0 / self.pHat) * (1.0 / self.numStreamSamples) * self.sumWeights;
+	self.sumWeights += weight;											// 更新总计权重
+	if (SAMPLE < (weight / (self.sumWeights + 0.00001))) 		// 按Reservoir更新原则更新样本（蓝噪声掷硬币）
+	{
+		self.sampl = other.sampl;
+		self.lum = lum;
+	}
+
+	if(self.lum <= 0) CleanGIReservoir(self);
 }

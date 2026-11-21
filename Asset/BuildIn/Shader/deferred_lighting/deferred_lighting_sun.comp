@@ -3,10 +3,8 @@
 #extension GL_EXT_samplerless_texture_functions : enable
 #include "include/common.glsl"
 
-
 layout(push_constant) uniform DeferredLightSetting {
     uint mode;
-    uint directOnly;
 } SETTING;
 
 #define THREAD_SIZE_X 16
@@ -21,12 +19,14 @@ void main()
     ivec2 pixel     = ivec2(gl_GlobalInvocationID.xy);
     vec2 uv         = ScreenPixToUV(pixel);
 
-    uint sunSlot = LIGHTS.lightSetting.sunSlot;
-    if(sunSlot == LIGHT_ID_INVALID) return;    // 无太阳：C++侧不声明本段，此处双保险
+    if(FetchDepth(uv) == 1.0f)
+    {
+        imageStore(SUN_DIRECT_COLOR, pixel, vec4(65504.0f, 0.0f, 0.0f, 0.0f));   // R=lit哨兵/GBA=零直射
+        imageStore(SUN_TRANSLUCENCY, pixel, vec4(1.0f, 0.0f, 0.0f, 0.0f));       // 变体刀：sky=lit旗标1
+        return;
+    }
 
-    if(FetchDepth(uv) == 1.0f) return;         // 天空早退不store（①已写黑）
-
-    SurfaceInfo gbuffer  = DecodeGBuffer(texelFetch(G_BUFFER_DIFFUSE_TRANSPARENT, pixel, 0),
+    SurfaceInfo S  = DecodeGBuffer(texelFetch(G_BUFFER_DIFFUSE_TRANSPARENT, pixel, 0),
                                          texelFetch(G_BUFFER_NORMAL_SPECF, pixel, 0),
                                          texelFetch(G_BUFFER_EMISSION, pixel, 0),
                                          texelFetch(G_BUFFER_GEOMETRIC_NORMAL_AO, pixel, 0),
@@ -36,55 +36,66 @@ void main()
     vec4 worldPos   = DepthToWorld(uv);
     vec3 V          = normalize((CAMERA.pos - worldPos).xyz);
 
-    LightStructGPU sun = LIGHTS.slot[sunSlot];
+    LightStructGPU sun = LIGHTS.slot[LIGHTS.lightSetting.sunSlot];    // C++侧hasSun门保证非INVALID
     vec3 sunDir     = -normalize(sun.mainDirection_id.xyz);
     vec3 sunColor   = sun.radiance_type.rgb;           // ★atmo插拔点1
     float sunAngle  = 0.008726647f;                    // ★atmo插拔点2（0.5°基准角，HRP同值）
 
-    // HRP日盘trick：着色法线朝半角向量H弯折→镜面高光张到日盘尺寸；漫反射用真法线。
-    // 占位角下弯折因子=1（不弯），trick随atmo真实角自动生效
     vec3 res;
     {
         vec3 H  = normalize(V + sunDir);
-        vec3 N0 = gbuffer.normal;
-        gbuffer.normal = normalize(mix(H, N0, 1.0f - dot(H, N0) * 0.3f *
-                                       (pow(sunAngle, 0.2f) / pow(0.008726647f, 0.2f))));
-        res  = PBS(PBS_SPECULAR, gbuffer, sunDir, sunColor, V);
-        gbuffer.normal = N0;
-        res += PBS(PBS_DIFFUSE, gbuffer, sunDir, sunColor, V);
+        vec3 N0 = S.normal;
+        float NoL = saturate(dot(N0, sunDir));    // 分量宏不折NoL（HRP宏语义），cosθ用真法线，弯折法线只进BRDF瓣
+        S.normal = normalize(mix(H, N0, 1.0f - dot(H, N0) * 0.3f * (pow(sunAngle, 0.2f) / pow(0.008726647f, 0.2f))));
+        res  = PBS(PBS_SPECULAR, S, sunDir, sunColor, V) * NoL;
+
+        S.normal = N0;
+        res += PBS(PBS_DIFFUSE, S, sunDir, sunColor, V) * NoL;
     }
 
-    // 角度抖动软影
-    float shadow = 1.0f;
-    {
-        int sampleNum = max(1, int(sunAngle / 0.008726647f) * 2);    // 占位角下=2
-        if(LightCastShadow(sun))
-        {
-            BNDSTATE(pixel);    // Sobol-BND蓝噪声（sampler.glsl），维度随SAMPLE自增
-            vec3 origin = worldPos.xyz + sunDir * GLOBAL_SETTING.rayTracingOffset;   // bias沿光线方向（对位旧RtDirectionalShadow）
+    float penumbraVal = 65504.0f;    // 不投影=lit
 
-            float lit = 0.0f;
-            for(int i = 0; i < sampleNum; i++)
+    if(RGBtoLuminance(res) == 0.0f)
+        penumbraVal = 0.0f;
+    else if(LightCastShadow(sun))
+    {
+        int sampleNum = 1;
+
+        BNDSTATE(pixel);
+        vec3 origin = worldPos.xyz + sunDir * GLOBAL_SETTING.rayTracingOffset;
+        float tanOfLightAngularRadius = tan(sunAngle);
+
+        // 刀E（11-12）：面积均匀盘抖动替代球面均匀球冠——官方Cosine::GetRay().xy投影到盘=面积均匀
+        // (z=√(1-u₁)→r²=u₁均匀，与UniformSampleDisk同分布)；球冠采样投影到盘是边缘密，密度谱相反。
+        // 太阳切平面基上组方向+normalize收尾(|dir|=1，t=欧氏距离与penumbra公式自洽，旧形态|dir|≈1+O(θ²))。
+        vec3 up        = abs(sunDir.z) < 0.999f ? vec3(0.0f, 0.0f, 1.0f) : vec3(1.0f, 0.0f, 0.0f);
+        vec3 sunBasisX = normalize(cross(up, sunDir));
+        vec3 sunBasisY = cross(sunDir, sunBasisX);
+
+        for(int i = 0; i < sampleNum; i++)
+        {
+            vec2 disk = UniformSampleDisk(vec2(SAMPLE, SAMPLE));
+            vec3 dir  = normalize(sunBasisX * (disk.x * tanOfLightAngularRadius)
+                                + sunBasisY * (disk.y * tanOfLightAngularRadius) + sunDir);
+
+            uint objectID; uint triangleID; vec3 barycentrics; float t; vec3 rayDir;
+            if(RayQueryCore(origin, origin + dir * MAX_RAY_TRACING_DISTANCE, 0, INSTANCE_MASK_SHADOW_CASTER, objectID, triangleID, barycentrics, t, rayDir))
             {
-                vec3 dir = sunDir + UniformSampleSphere(vec2(SAMPLE, SAMPLE)).xyz * sunAngle;
-                lit += RayQueryVisibility(origin, origin + dir * MAX_RAY_TRACING_DISTANCE,0, INSTANCE_MASK_SHADOW_CASTER) ? 0.0f : 1.0f;
+                penumbraVal = min(penumbraVal, min(t * tanOfLightAngularRadius * 0.5f, 32768.0f));   // 半影半径=dist×tan/2
             }
-            shadow = lit / float(sampleNum);
-        }
-
-        if(SETTING.mode == 4)    // mode4属主：太阳阴影可视化（软影0..1，旧版为二值）
-        {
-            imageStore(FINAL_COLOR, pixel, vec4(vec3(shadow), 1.0f));
-            return;
         }
     }
 
-    if(SETTING.mode == 0 || SETTING.mode == 17)    // 其余mode：直通不store
+    if(SETTING.mode == 4)    // 可视化噪声mask（白=lit）
     {
-        if(any(greaterThan(res, vec3(0.0f))) && shadow > 0.0f)
-        {
-            vec4 prev = imageLoad(FINAL_COLOR, pixel);
-            imageStore(FINAL_COLOR, pixel, vec4(prev.rgb + res * shadow, 1.0f));
-        }
+        imageStore(FINAL_COLOR, pixel, vec4(vec3(penumbraVal >= 65504.0f ? 1.0f : 0.0f), 1.0f));
+        imageStore(SUN_TRANSLUCENCY, pixel, vec4(penumbraVal >= 65504.0f ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f));
+        return;
     }
+
+    // 变体刀（11-12，SIGMA_SHADOW_TRANSLUCENCY迁移）：x=lit旗标=官方PackTranslucency同构
+    // （hitDist≥65504→1；背光/命中→0——penumbraVal三分类恰好承载同一判据：
+    //   65504=lit→1 / 0=背光硬影类→0 / (0,32768]=半影命中→0）；yzw=透射色，opaque场景恒0
+    imageStore(SUN_TRANSLUCENCY, pixel, vec4(penumbraVal >= 65504.0f ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f));
+    imageStore(SUN_DIRECT_COLOR, pixel, vec4(penumbraVal, res));
 }

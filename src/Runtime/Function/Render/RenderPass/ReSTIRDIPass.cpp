@@ -46,10 +46,11 @@ void ReSTIRDIPass::Build(RDGBuilder& builder)
         RDGTextureHandle normal          = builder.GetTexture("G-Buffer Normal/Roughness");
         RDGTextureHandle emission        = builder.GetTexture("G-Buffer Emission");
         RDGTextureHandle specularF0      = builder.GetTexture("G-Buffer Specular F0/Roughness");
+        RDGTextureHandle geometricNormal = builder.GetTexture("G-Buffer Geometric Normal/AO");   // 刀②2c：FetchRestirDISurface用
         RDGTextureHandle reprojectionOut = builder.GetTexture("Reprojection Out");
-        RDGTextureHandle outColor        = builder.GetTexture("Noisy HDR Color");
+        RDGTextureHandle outColor        = builder.GetTexture("DI Noisy HDR Color");
 
-        RDGTextureHandle restirDiffuseColor = builder.GetOrCreateTexture("ReSTIR Diffuse Color") 
+        RDGTextureHandle restirDiffuseColor = builder.GetOrCreateTexture("GI Diffuse Noisy HDR") 
             .Exetent({windowExtent.width, windowExtent.height, 1})
             .Format(EngineContext::Render()->GetHdrColorFormat())
             .ArrayLayers(1)
@@ -59,7 +60,7 @@ void ReSTIRDIPass::Build(RDGBuilder& builder)
             .AllowRenderTarget()
             .Finish();
                 
-        RDGTextureHandle restirSpecularColor = builder.GetOrCreateTexture("ReSTIR Specular Color") 
+        RDGTextureHandle restirSpecularColor = builder.GetOrCreateTexture("GI Specular Noisy HDR") 
             .Exetent({windowExtent.width, windowExtent.height, 1})
             .Format(EngineContext::Render()->GetHdrColorFormat())
             .ArrayLayers(1)
@@ -93,6 +94,7 @@ void ReSTIRDIPass::Build(RDGBuilder& builder)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_GBUFFER_NORMAL, 0, normal)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_GBUFFER_EMISSION, 0, emission)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_GBUFFER_SPECF0, 0, specularF0)
+            .Read(2, SET2_BINDING_GBUFFER_GEOMETRIC_NORMAL_AO, 0, geometricNormal)   // 刀②2c：FetchRestirDISurface
             .Read(2, SET2_BINDING_REPROJECTION_RESULT, 0, reprojectionOut)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_SETTING, 0, settingBuf)
             .Read(2, SET2_BINDING_HISTORY_DEPTH, 0, builder.GetTexture("Depth"))
@@ -121,6 +123,7 @@ void ReSTIRDIPass::Build(RDGBuilder& builder)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_GBUFFER_NORMAL, 0, normal)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_GBUFFER_EMISSION, 0, emission)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_GBUFFER_SPECF0, 0, specularF0)
+            .Read(2, SET2_BINDING_GBUFFER_GEOMETRIC_NORMAL_AO, 0, geometricNormal)   
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_SETTING, 0, settingBuf)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_RESERVOIRS, 0, reservoirBuf[0])
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_RESULT_RESERVOIRS, 0, reservoirB)
@@ -145,6 +148,7 @@ void ReSTIRDIPass::Build(RDGBuilder& builder)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_GBUFFER_NORMAL, 0, normal)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_GBUFFER_EMISSION, 0, emission)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_GBUFFER_SPECF0, 0, specularF0)
+            .Read(2, SET2_BINDING_GBUFFER_GEOMETRIC_NORMAL_AO, 0, geometricNormal)  
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_SETTING, 0, settingBuf)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_RESULT_RESERVOIRS, 0, reservoirB)
             .ReadWrite(2, SET2_BINDING_FINAL_COLOR, 0, outColor)

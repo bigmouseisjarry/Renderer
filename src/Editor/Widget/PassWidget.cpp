@@ -229,18 +229,13 @@ void PassWidget::ClipmapPassUI(std::shared_ptr<ClipmapPass> pass)
 
 void PassWidget::DeferredLightingPassUI(std::shared_ptr<DeferredLightingPass> pass)
 {
-    bool directOnly = pass->setting.directOnly > 0 ? true : false;
-    ImGui::Checkbox("Direct lighting only", &directOnly);
-    pass->setting.directOnly = directOnly ? 1 : 0;
-
-
 	if (ImGui::RadioButton("Color", pass->setting.mode == 0))
 		pass->setting.mode = 0;
 	ImGui::SameLine();
 	if (ImGui::RadioButton("Normal", pass->setting.mode == 1))
 		pass->setting.mode = 1;
 	ImGui::SameLine();
-	if (ImGui::RadioButton("Roughness/Metallic", pass->setting.mode == 2))
+	if (ImGui::RadioButton("Roughness/F0", pass->setting.mode == 2))   // 绿槽=F0亮度（metallic槽已改transparent）
 		pass->setting.mode = 2;
 
     //////////////////////////////////
@@ -252,27 +247,18 @@ void PassWidget::DeferredLightingPassUI(std::shared_ptr<DeferredLightingPass> pa
 	ImGui::SameLine();
 	if (ImGui::RadioButton("Linear depth", pass->setting.mode == 5))
 		pass->setting.mode = 5;
-	ImGui::SameLine();
-	if (ImGui::RadioButton("Shadow cascade", pass->setting.mode == 6))
-		pass->setting.mode = 6;
 
     //////////////////////////////////
-	if (ImGui::RadioButton("Cluster light count", pass->setting.mode == 7))
+	if (ImGui::RadioButton("Tile light count", pass->setting.mode == 7))   // 热力色带（旧灰度/8斜坡近黑+白饱和）
 		pass->setting.mode = 7;
     ImGui::SameLine();
-	if (ImGui::RadioButton("Cluster XY", pass->setting.mode == 8))
+	if (ImGui::RadioButton("Tile XY", pass->setting.mode == 8))
 		pass->setting.mode = 8;
 	ImGui::SameLine();
-	if (ImGui::RadioButton("Cluster Z", pass->setting.mode == 9))
+	if (ImGui::RadioButton("ZBin", pass->setting.mode == 9))
 		pass->setting.mode = 9;
 
     //////////////////////////////////
-	if (ImGui::RadioButton("Indirect light", pass->setting.mode == 10))
-		pass->setting.mode = 10;
-	ImGui::SameLine();
-	if (ImGui::RadioButton("Indirect irradiance", pass->setting.mode == 11))
-		pass->setting.mode = 11;
-    ImGui::SameLine();
 	if (ImGui::RadioButton("AO", pass->setting.mode == 12))
 		pass->setting.mode = 12;
     ImGui::SameLine();
@@ -291,34 +277,21 @@ void PassWidget::DeferredLightingPassUI(std::shared_ptr<DeferredLightingPass> pa
     ImGui::SameLine();
     if (ImGui::RadioButton("directLightColor", pass->setting.mode == 17))
         pass->setting.mode = 17;
-    ImGui::SameLine();
-    if (ImGui::RadioButton("BRDFspecular", pass->setting.mode == 18))
-        pass->setting.mode = 18;
-    ImGui::SameLine();
-    if (ImGui::RadioButton("BRDFdiffuse", pass->setting.mode == 19))
-        pass->setting.mode = 19;
 }
 
 void PassWidget::SSSRPassUI(std::shared_ptr<SSSRPass> pass)
 {
     bool enableSkybox = pass->setting.enableSkybox > 0 ? true : false;
     bool reflectionOnly = pass->setting.reflectionOnly > 0 ? true : false;
-    bool visualizeHitUV = pass->setting.visualizeHitUV > 0 ? true : false;
-    bool visualizeHitMask = pass->setting.visualizeHitMask > 0 ? true : false;
 
-    if (ImGui::RadioButton("Trace HiZ", pass->setting.mode == 0))
-		pass->setting.mode = 0; 
+    if (ImGui::RadioButton("Ray trace surface cache", pass->setting.UseHiz == 0))
+		pass->setting.UseHiz = 0;
     ImGui::SameLine();
-    if (ImGui::RadioButton("Ray trace surface cache", pass->setting.mode == 1))
-		pass->setting.mode = 1; 
-    ImGui::SameLine();
-    if (ImGui::RadioButton("Hybrid trace", pass->setting.mode == 2))
-		pass->setting.mode = 2; 
+    if (ImGui::RadioButton("Hybrid trace", pass->setting.UseHiz != 0))
+		pass->setting.UseHiz = 1;
 
 	ImGui::Checkbox("Enable skybox ibl", &enableSkybox);
     ImGui::Checkbox("Reflection only", &reflectionOnly);
-    ImGui::Checkbox("Visualize hit UV", &visualizeHitUV);
-    ImGui::Checkbox("Visualize hit mask", &visualizeHitMask);
 
 	ImGui::DragInt("Max mip", &pass->setting.maxMip, 1.0f, 0, 10);
 	ImGui::DragInt("Start mip", &pass->setting.startMip, 1.0f, 0, 10);
@@ -334,8 +307,6 @@ void PassWidget::SSSRPassUI(std::shared_ptr<SSSRPass> pass)
 	
     pass->setting.enableSkybox = enableSkybox ? 1 : 0;
     pass->setting.reflectionOnly = reflectionOnly ? 1 : 0;
-    pass->setting.visualizeHitUV = visualizeHitUV ? 1 : 0;
-    pass->setting.visualizeHitMask = visualizeHitMask ? 1 : 0;
 }
 
 void PassWidget::VolumetricFogPassUI(std::shared_ptr<VolumetricFogPass> pass)
@@ -417,8 +388,6 @@ void PassWidget::ReSTIRGIPassUI(std::shared_ptr<ReSTIRGIPass> pass)
     ImGui::DragFloat("Spatial position threshold", &pass->setting.spatialPosThreshold, 0.1f, 0);
     ImGui::DragFloat("Spatial normal threshold", &pass->setting.spatialNormalThreshold, 0.1f, 0);
     ImGui::DragFloat("Spatial radius", &pass->setting.spatialRadius, 0.1f, 0);
-
-    ImGui::DragFloat("Surface Cache Factor", &pass->setting.surfaceCacheFactor, 0.01f, 0);
 
     pass->setting.spatialReuse = spatialReuse ? 1 : 0;
     pass->setting.temporalReuse = temporalReuse ? 1 : 0;

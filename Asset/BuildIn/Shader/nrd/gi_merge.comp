@@ -1,0 +1,65 @@
+#version 460
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+
+#include "include/common.glsl"
+
+// ———— GI Merge（命名流程刀：DI/GI分通道的正式合并点，Noisy HDR Color唯一写入者）————
+// 由nrd_combine.comp升格；b-2刀吸收太阳影应用，升格通用Merge。
+// 【需要的输入】DI终值（FINAL_COLOR槽=DI Noisy HDR Color）；
+//               太阳直射+降噪影（SIGMA链：SUN_DIRECT_TEX的GBA=不带影直射 × SUN_SHADOW_DENOISED=x²；
+//               applySunShadow=0时双哑元不读——NRD关/无太阳配置）；
+//               GI Diffuse/Specular（NRD打包格式或裸rgba16f，PC旗选；无通道时绑哑元不读）；
+//               GBuffer diffuse（demodulate时）
+// 【做出的产出】Noisy HDR Color（OUT_COLOR槽）= DI + 太阳直射×降噪影 + GI diffuse + GI specular（TAA前完整辐射）
+// 【铁律】单写入者：本pass无条件执行（GI关闭时=DI直拷）；DI与GI在降噪前后都分通道；
+//        降噪位可插拔（NRD REBLUR/RELAX/SIGMA、SVGF、未来自研链——解包旗区分格式）
+layout(push_constant) uniform GIMergeSetting {
+    uint addDiffuse;        // GI漫反射通道在绑（0=哑元绑定不读）
+    uint addSpecular;
+    uint unpackDiffuse;     // 1=NRD打包格式(REBLUR)解包；0=裸rgba16f（SVGF/无降噪fallback）
+    uint unpackSpecular;    // 1=NRD打包格式(RELAX)解包；0=裸rgba16f
+    uint demodulate;        // ×GBuffer diffuse（NRD路径存量语义；SVGF路径恒0=其输出已乘过；不碰太阳项=完整辐射非demod信号）
+    uint applySunShadow;    // 1=太阳影链在绑（b-2）；0=哑元不读
+} SETTING;
+
+#define THREAD_SIZE_X 16
+#define THREAD_SIZE_Y 16
+#define THREAD_SIZE_Z 1
+layout (local_size_x = THREAD_SIZE_X,
+        local_size_y = THREAD_SIZE_Y,
+        local_size_z = THREAD_SIZE_Z) in;
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+
+    vec3 di = imageLoad(FINAL_COLOR, pixel).xyz;    // DI终值（①覆盖写；太阳段SIGMA开启时不写入本图）
+
+    vec3 sun = vec3(0.0f);
+    if(SETTING.applySunShadow != 0u)
+    {
+        float shadow = texelFetch(SUN_SHADOW_DENOISED, pixel, 0).r;             // R8，NRD终输出=PackShadow(sqrt编码)
+        sun = texelFetch(SUN_DIRECT_TEX, pixel, 0).gba * shadow * shadow;       // ×shadow²=解码还原（11-11旁路撤销）
+    }
+
+    vec3 gi = vec3(0.0f);
+    if(SETTING.addDiffuse != 0u)
+    {
+        gi += SETTING.unpackDiffuse != 0u ?
+            REBLUR_BackEnd_UnpackRadianceAndNormHitDist(texelFetch(NRD_OUT_DIFFUSE, pixel, 0)).xyz :
+            texelFetch(NRD_OUT_DIFFUSE, pixel, 0).xyz;
+    }
+    if(SETTING.addSpecular != 0u)
+    {
+        gi += SETTING.unpackSpecular != 0u ?
+            RELAX_BackEnd_UnpackRadiance(texelFetch(NRD_OUT_SPECULAR, pixel, 0)).xyz :
+            texelFetch(NRD_OUT_SPECULAR, pixel, 0).xyz;
+    }
+    if(SETTING.demodulate != 0u && (SETTING.addDiffuse != 0u || SETTING.addSpecular != 0u))
+    {
+        gi *= texelFetch(G_BUFFER_DIFFUSE_TRANSPARENT, pixel, 0).xyz;
+    }
+
+    imageStore(OUT_COLOR, pixel, vec4(di + sun + gi, 1.0f));
+}

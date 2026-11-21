@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
 
 	
 #include "include/common.glsl"	
@@ -28,6 +29,7 @@ void main()
     vec3 F0         = gbffer6.rgb;
     float depth     = FetchDepth(uv);
     vec4 worldPos   = DepthToWorld(uv, depth);
+    SurfaceInfo S   = FetchRestirDISurface(pixel);    // 刀②2c：权威DecodeGBuffer
 
     /////////////////////////////////////////////////////////
 
@@ -40,9 +42,7 @@ void main()
         {
             uint lightID = res.sampl.lightID;
 
-            vec3 pHat = EvaluatePHatFull(
-                lightID, worldPos.xyz, normal,
-                diffuse, roughness, F0, specF);
+            vec3 pHat = EvaluatePHatFull(lightID, S, worldPos.xyz);
 
             finalColor.xyz += pHat * res.w;
             finalColor.w = HitDistance(lightID, worldPos.xyz);  // hitDistance
@@ -53,21 +53,25 @@ void main()
             finalColor = vec4(0.0f);
             for(uint lightID = LIGHTS.lightSetting.directionalLightCnt; lightID < LIGHTS.lightSetting.directionalLightCnt + LIGHTS.lightSetting.pointLightCnt; lightID++)   // 真紧凑局部灯块[D,D+L)密集直访
             {
-                vec3 pHat = EvaluatePHatFull(
-                lightID, worldPos.xyz, normal,
-                diffuse, roughness, F0, specF);
+                vec3 pHat = EvaluatePHatFull(lightID, S, worldPos.xyz);
 
                 finalColor.xyz += pHat;
             }
         }
 
-        // 可以把平行光加上
+        // 刀②2c：方向灯段PBS化（薄壳DirectionalLighting F0版退役；[0,D)逐灯=多方向灯就绪，
+        // D=1时与旧slot0口径一致；bias=0口径保持，RTShadow统一入口+LightCastShadow外置守卫）
         {
-            vec3 N = normalize(normal);
             vec3 V = normalize(CAMERA.pos.xyz - worldPos.xyz);
-
-            finalColor.xyz +=   DirectionalLighting(diffuse, roughness, F0, specF, worldPos, N, V) *
-                                RtDirectionalShadow(worldPos, 0.0f);
+            uint dirCnt = LIGHTS.lightSetting.directionalLightCnt;
+            for(uint i = 0; i < dirCnt; i++)
+            {
+                SolvedLight light = SolveDirectionalLight(LIGHTS.slot[i], worldPos.xyz);
+                vec3 lres = PBS(PBS_FULLY, S, light.dir, light.radiance, V);
+                if(any(greaterThan(lres, vec3(0.0f))) && light.castShadow)
+                    lres *= RTShadow(light.end, worldPos, 0.0f);
+                finalColor.xyz += lres;
+            }
         }
     }
 

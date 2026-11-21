@@ -946,7 +946,9 @@ void PassExecutionPhase::record_stream_range(RDGDependencyGraphRef graph, PerFra
 void PassExecutionPhase::execute_pass(RDGDependencyGraphRef graph, PerFrameCommonResourceRef executor,
                                       uint32_t queueIndex, RDGPassNodeRef pass, RHICommandListRef command)
 {
-    ENGINE_TIME_SCOPE_STR("PassExecutionPhase::" + pass->Name());
+    // 11-08删：ENGINE_TIME_SCOPE_STR逐pass计时——多队列worker并发进宏=timers[slot]的std::map
+    // 无锁并发插入（簇3重灾区）；且它量的是CPU录制时间，pass真实执行时长已有GPU侧
+    // WriteTimestamp（上方wait/post打点）覆盖，信息无损。CPU侧聚合粒度回到on_execute级。
 
     if (config_.enable_debug_output)
     {

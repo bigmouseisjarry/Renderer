@@ -16,6 +16,57 @@ vec4 CardNDCToLocal(vec3 ndcPos, in MeshCardInfo card)
     return localPos;
 }
 
+// ———— 下放私有件（11-06自light.glsl迁入：旧版Lighting系列漫射残部，全库唯一消费者=本pass）————
+// 本pass为刀③裁定的休眠设施（零现行消费者）；cache转型刀时随ResolveBRDF metallic族依赖一并处置
+vec3 DirectionalDiffuseLighting(
+    vec3 albedo, float roughness, float metallic,
+    vec4 worldPos, vec3 N, vec3 V)
+{
+    vec3 dirColor = vec3(0.0f);
+	if(LIGHTS.lightSetting.directionalLightCnt != 0)	// 目前只支持一个
+    {
+        LightStructGPU dirLight = LIGHTS.slot[0];
+
+        vec3 L = -normalize(dirLight.mainDirection_id.xyz);
+        float NoL = saturate(dot(N, L));
+
+        float dirShadow     = 1.0f;
+
+        vec3 radiance = dirShadow *           //辐射率 = 阴影值 * 光强 * 颜色
+                        dirLight.radiance_type.rgb;
+
+        vec3 f_r = ResolveBRDF(albedo, roughness, metallic, N, V, L).diffuse;
+
+        dirColor += max(vec3(0.0f), f_r * radiance * NoL);
+     }
+    return dirColor;
+}
+
+vec3 PointDiffuseLighting(
+    vec3 albedo, float roughness, float metallic,
+    vec4 worldPos, vec3 N, vec3 V, uint lightID)
+{
+	if(lightID == LIGHT_ID_INVALID) return vec3(0.0f);
+
+    LightStructGPU pointLight = LIGHTS.slot[lightID];
+
+    float pointDistance = length(worldPos.xyz - pointLight.position_range.xyz);
+
+    vec3 L = normalize(pointLight.position_range.xyz - worldPos.xyz);
+    float NoL = saturate(dot(N, L));
+
+    float pShadow = 1.0f;
+    float attenuation   = PointLightFalloff(pointDistance, pointLight.position_range.w);
+
+    vec3 radiance = pShadow *               //辐射率 = 阴影值 * 光强 * 颜色 * 衰减
+                    pointLight.radiance_type.rgb *
+                    attenuation;
+
+    vec3 f_r = ResolveBRDF(albedo, roughness, metallic, N, V, L).diffuse;
+
+    return max(vec3(0.0f), f_r * radiance * NoL);
+}
+
 #define THREAD_SIZE_X SURFACE_CACHE_DIRECT_LIGHTING_TILE_SIZE
 #define THREAD_SIZE_Y SURFACE_CACHE_DIRECT_LIGHTING_TILE_SIZE
 #define THREAD_SIZE_Z 1
@@ -110,26 +161,34 @@ void main()
     // vec3 V = normalize(CAMERA.pos.xyz - worldPos.xyz);	// 对于漫反射，V取值应该不影响结果
                                                         // 直接用CAMERA是错误的，观察位置不是用于场景渲染的相机位置，再怎么也该是card光栅使用的虚拟相机位置
 
-    vec3 directLightColor = DirectionalDiffuseLighting(albedo, roughness, metallic, worldPos, N, V) *
-                            RtDirectionalShadow(worldPos, 0.0f);                                        // 平行光源是CSM，对于镜头外的覆盖不对，暂时用光追实现，后续改成虚拟阴影贴图？
+    // 平行光源是CSM，对于镜头外的覆盖不对，暂时用光追实现，后续改成虚拟阴影贴图？
+    // （RTShadow统一入口：cnt/L/LightCastShadow守卫外置——slot0形态与旧RtDirectionalShadow逐段等价）
+    float dirShadow = 1.0f;
+    if(LIGHTS.lightSetting.directionalLightCnt != 0)
+    {
+        LightStructGPU dirLight = LIGHTS.slot[0];
+        vec3 dirL = -normalize(dirLight.mainDirection_id.xyz);
+        if(LightCastShadow(dirLight))
+            dirShadow = RTShadow(worldPos.xyz + dirL * MAX_RAY_TRACING_DISTANCE, worldPos, 0.0f);
+    }
+
+    vec3 directLightColor = DirectionalDiffuseLighting(albedo, roughness, metallic, worldPos, N, V) * dirShadow;
                             //PointDiffuseLighting(albedo, roughness, metallic, worldPos, N, V);       // 这个是Cluster based，镜头外无效
 
     for(int i = 0; i < sharedPointLightCount; i++)
     {
-        directLightColor += PointDiffuseLighting(albedo, roughness, metallic, worldPos, N, V, sharedPointLightIDs[i]) *
-                            RtPointShadow(sharedPointLightIDs[i], worldPos);                                // RT阴影
+        LightStructGPU scLight = LIGHTS.slot[sharedPointLightIDs[i]];
+        float pShadow = LightCastShadow(scLight) ? RTShadow(scLight.position_range.xyz, worldPos, 0.0f) : 1.0f;
+        directLightColor += PointDiffuseLighting(albedo, roughness, metallic, worldPos, N, V, sharedPointLightIDs[i]) * pShadow;    // RT阴影
     }
 
-    // vec3 indirectLightColor = IndirectLighting(diffuse, roughness, metallic, worldPos, N, V);            // 间接光照目前使用的是DDGI，之后改成gather
-    //                                                                                                      // DDGI里计算切比雪夫系数时会使用V做偏移，置零就不会视角相关   
-    vec3 indirectIrradiance = IndirectIrradiance(worldPos, N, vec3(0.0f));
-    vec3 f_diffuse  = Diffuse_Lambert(albedo);
-    float NoV = saturate(dot(N, V));
-    vec3 k_diffuse = 1.0 - FresnelSchlickRoughness(NoV, F0, roughness);
-    vec3 indirectLightColor = (1.0 - metallic) * f_diffuse * k_diffuse * indirectIrradiance;    
+    // ———— 接缝注释（刀③DDGI退役：本cache的间接光项已拔除）————
+    // 【本pass产出】card atlas的直接光漫反射+RT阴影 + 自发光（输入=同atlas的albedo/normal/roughness/深度）
+    // 【已拔除项】DDGI间接辐照（原IndirectIrradiance(worldPos,N,vec3(0))×漫反射率）
+    // 【未来回填】四GI/次表面pass落地后按需重接间接项（或cache整体转型为辐射缓存）
+    // 【现行消费者】无（restir_gi已转NEE、sssr已转金字塔/NEE——cache作为保留设施休眠）
 
-
-    finalColor.xyz += directLightColor + indirectLightColor + emission.xyz;
+    finalColor.xyz += directLightColor + emission.xyz;
     // 1+3+5
     imageStore(CACHE_LIGHTING, atlasPixel, finalColor);
     //imageStore(CACHE_LIGHTING, atlasPixel, vec4(worldPos));

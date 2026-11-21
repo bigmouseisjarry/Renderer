@@ -44,7 +44,8 @@ void main()
 
     mat4 model          = FetchModel(objectID);
     uvec3 index         = FetchTriangleIndex(objectID, triangleID, barycentrics);
-    vec4 pos            = FetchTrianglePos(objectID, index, barycentrics);
+    uint vertex         = FetchVertex(objectID);
+    vec4 pos            = FetchTrianglePos(vertex, index, barycentrics);
     vec4 worldPos       = model * pos; 
 
     // vec3 worldPos = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT;    // 精度不高

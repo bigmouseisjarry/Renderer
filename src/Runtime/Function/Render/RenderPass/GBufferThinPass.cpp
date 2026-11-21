@@ -29,7 +29,7 @@ RHIGraphicsPipelineRef GBufferThinPassProcessor::OnCreatePipeline(const DrawPipe
     pipelineInfo.colorAttachmentFormats[0]      = FORMAT_R8G8B8A8_UNORM;               // diffuse预乘+transparent
     pipelineInfo.colorAttachmentFormats[1]      = FORMAT_R8G8B8A8_UNORM;               // 八面体2×12位拼+specF
     pipelineInfo.colorAttachmentFormats[2]      = FORMAT_R8G8B8A8_UNORM;               // emission RGBM
-    pipelineInfo.colorAttachmentFormats[3]      = FORMAT_R32G32_SFLOAT;                // velocity
+    pipelineInfo.colorAttachmentFormats[3]      = FORMAT_R16G16B16A16_SFLOAT;  // 刀A：velocity RGBA16F(z=2.5D MV)                // velocity
     pipelineInfo.colorAttachmentFormats[4]      = FORMAT_R32_UINT;                     // objectID
     pipelineInfo.colorAttachmentFormats[5]      = FORMAT_R8G8B8A8_UNORM;               // 八面体几何法线+AO
     pipelineInfo.colorAttachmentFormats[6]      = FORMAT_R8G8B8A8_UNORM;               // F0+roughness
@@ -78,7 +78,7 @@ void GBufferThinPass::Init()
     pipelineInfo.colorAttachmentFormats[0]      = FORMAT_R8G8B8A8_UNORM;
     pipelineInfo.colorAttachmentFormats[1]      = FORMAT_R8G8B8A8_UNORM;
     pipelineInfo.colorAttachmentFormats[2]      = FORMAT_R8G8B8A8_UNORM;
-    pipelineInfo.colorAttachmentFormats[3]      = FORMAT_R32G32_SFLOAT;
+    pipelineInfo.colorAttachmentFormats[3]      = FORMAT_R16G16B16A16_SFLOAT;  // 刀A：velocity RGBA16F(z=2.5D MV)
     pipelineInfo.colorAttachmentFormats[4]      = FORMAT_R32_UINT;
     pipelineInfo.colorAttachmentFormats[5]      = FORMAT_R8G8B8A8_UNORM;
     pipelineInfo.colorAttachmentFormats[6]      = FORMAT_R8G8B8A8_UNORM;

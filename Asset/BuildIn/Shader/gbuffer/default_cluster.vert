@@ -30,11 +30,12 @@ void main()
     mat4 model          = FetchModel(objectID);
     mat4 prevModel      = FetchPrevModel(objectID);
     uint index          = FetchIndex(objectID, indexOffset);
-    vec4 pos            = FetchPos(objectID, index);
-    vec3 worldNormal    = FetchWorldNormal(FetchNormal(objectID, index), model);
-    vec4 worldTangent   = FetchWorldTangent(FetchTangent(objectID, index), model);
-    vec3 color          = FetchColor(objectID, index); 
-    vec2 texCoord       = FetchTexCoord(objectID, index);      
+    uint vertex         = FetchVertex(objectID);
+    vec4 pos            = FetchVertexPos(vertex, index);
+    vec3 worldNormal    = FetchWorldNormal(FetchVertexNormal(vertex, index), model);
+    vec4 worldTangent   = FetchWorldTangent(FetchVertexTangent(vertex, index), model);
+    vec3 color          = FetchVertexColor(vertex, index);
+    vec2 texCoord       = FetchVertexTexCoord(vertex, index);
 
     OUT_POSITION        = model * pos;
     OUT_PREV_POSITION   = prevModel * pos;

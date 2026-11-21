@@ -32,6 +32,7 @@ public:
 
 	inline bool CastShadow() const				   			 		{ return castShadow; }
 	inline bool Enable() const					    				{ return enable; }
+    inline Vec3 Front() const                                                       { return front; }   // b-2: NRD SIGMA lightDirection用（NRD需求=指向光源方向，调用侧取负）
 
 private:
 	Vec3 color = Vec3::Ones();

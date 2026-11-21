@@ -17,7 +17,7 @@ void main()
 {
     // 采集（GetSurfaceInfo，bakeIridescence=true——透明直通路径与thin同族，对位HRP的Transparent_frag inline着色版；
     // 采集就绪等PBS直通接入，当前输出为stub预览：预乘diffuse）
-    SurfaceInfo surface = GetSurfaceInfo(IN_ID, IN_TEXCOORD, IN_POSITION.xyz, IN_NORMAL, IN_TANGENT, VIS_IN_COLOR, true);
+    SurfaceInfo surface = GetSurfaceInfo(IN_ID, IN_TEXCOORD, IN_POSITION.xyz, IN_NORMAL, IN_TANGENT, VIS_IN_COLOR, true, CAMERA.pos.xyz - IN_POSITION.xyz);
 
     if(FetchMaterial(IN_ID).alphaClip >= 1.0f - surface.transparent)
         discard;    // 透明度测试

@@ -19,7 +19,7 @@ public:
 private:
 	struct SSSRSetting 
 	{
-		int mode = 1;
+		int UseHiz = 0;			// 0=纯RT 1=Hybrid(先HiZ屏内失效回退RT)；旧mode三值已退役(0纯屏HiZ删/1→UseHiz=0/2→UseHiz=1)
 		int maxMip = 7;			// 一个限制条件是hiz分辨率必须是二次幂，否则每层mip边缘对不上
 		int startMip = 0;		// 这里没有单独处理，因此只能用前1152 / 9 = 128 = 2^7 层?  实际用10好像也行
 		int endMip = 0;
@@ -32,19 +32,15 @@ private:
 		float screenFade = 0.2f;
 		float filterBlend = 0.95f;	
 
-		int enableSkybox = 1;		
+		int enableSkybox = 1;
 		int reflectionOnly = 0;
-		int visualizeHitUV = 0;
-		int visualizeHitMask = 0;
 	};
 	SSSRSetting setting = {};
 
-    Shader computeShader[4];
+    Shader computeShader[3];
 
     RHIRootSignatureRef rootSignature;
-    RHIComputePipelineRef computePipeline[4];
-
-	TextureRef historyColorTex;
+    RHIComputePipelineRef computePipeline[3];
 
 	EnablePassEditourUI()
 };

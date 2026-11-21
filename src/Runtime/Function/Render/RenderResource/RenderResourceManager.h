@@ -73,7 +73,7 @@ enum PerFrameBindingID
     SET0_BINDING_CAMERA,
 
     // set1 = bindless资源池集
-    // 分组：数据表(0-7) / 静态资源(8-9) / 顶点流bindless池(10-18) / 采样器与纹理池(19-25)
+    // 分组：数据表(0-7) / 静态资源(8) / 顶点流bindless池(9-17) / 采样器与纹理池(18-24)
     SET1_BINDING_TLAS = 0,
     SET1_BINDING_OBJECT,
     SET1_BINDING_MATERIAL,
@@ -83,7 +83,7 @@ enum PerFrameBindingID
     SET1_BINDING_MESH_CLUSTER,
     SET1_BINDING_MESH_CLUSTER_GROUP,
     SET1_BINDING_SKYBOX_IBL,
-    SET1_BINDING_STBN,
+    // SET1_BINDING_STBN,                       // 三段⑥退役（11-09）：STBN零调用者链路整体删除；注释位=槽号随之后移，GLSL defines已同步重排
     SET1_BINDING_BINDLESS_POSITION,
     SET1_BINDING_BINDLESS_NORMAL,
     SET1_BINDING_BINDLESS_TANGENT,
@@ -101,10 +101,10 @@ enum PerFrameBindingID
     SET1_BINDING_BINDLESS_TEXTURE_CUBE,
     SET1_BINDING_BINDLESS_TEXTURE_3D,
 
-    SET1_BINDING_DDGI_SETTING,                      // =26 
-    SET1_BINDING_SOBOL,                             // =27 Sobol-BND组3：Heitz三张整数LUT（尾部追加）
-    SET1_BINDING_SCRAMBLING_TILE,                   // =28
-    SET1_BINDING_RANKING_TILE,                      // =29
+    SET1_BINDING_DDGI_SETTING,                      // =25
+    SET1_BINDING_SOBOL,                             // =26 Sobol-BND组3：Heitz三张整数LUT（尾部追加）
+    SET1_BINDING_SCRAMBLING_TILE,                   // =27
+    SET1_BINDING_RANKING_TILE,                      // =28
     SET1_BINDING_MAX_ENUM,//
 };
 
@@ -147,7 +147,7 @@ enum Set2BindingID
     SET2_BINDING_DI_DIFFUSE_COLOR,                   // =29 RW
     SET2_BINDING_DI_SPECULAR_COLOR,                  // =30 RW
 
-    // DDGI域 31-37（全RW_TEXTURE）
+    // DDGI域 31-37 已退役（刀③DDGI退役；枚举墓碑保号，槽位不复用）
     SET2_BINDING_DDGI_TRACE_ALBEDO_METALLIC,         // =31 rgba8
     SET2_BINDING_DDGI_TRACE_NORMAL_ROUGHNESS,        // =32 rgba8_snorm
     SET2_BINDING_DDGI_TRACE_EMISSION,                // =33 rgba16f
@@ -243,6 +243,12 @@ enum Set2BindingID
     // ZBin灯剔除域
     SET2_BINDING_TILE_LIGHTS,                       // =102 RW_BUFFER（每tile段=[count|entry×32]）
     SET2_BINDING_BIN_LIGHT_MASKS,                   // =103 已退役
+
+    // 太阳直射SIGMA域 104-107（b-1/b-2刀+107变体刀；"Sun Direct Noisy HDR" R=penumbra/GBA=直射；105/106=Merge读侧）
+    SET2_BINDING_SUN_DIRECT_COLOR,                  // =104 RW rgba16f
+    SET2_BINDING_SUN_DIRECT_TEX,                    // =105
+    SET2_BINDING_SUN_SHADOW_DENOISED,               // =106
+    SET2_BINDING_SUN_TRANSLUCENCY,                  // =107 RW rgba8（TRANSLUCENCY变体：x=lit旗标/yzw=透射色）
 
     SET2_BINDING_MAX_ENUM,//
 };
@@ -381,7 +387,6 @@ private:
         std::array<TextureRef, 2> depthTexture;         // 本帧，上一帧
         std::array<TextureRef, 2> depthPyramidTexture;  // MIN, MAX 
         TextureRef velocityTexture;
-        std::array<TextureRef, 64> stbnTexture;
         TextureRef sobolTexture;                    // Sobol-BND组3：256x256基序列（UNORM直读整数）
         TextureRef scramblingTileTexture;           // 128x1024，3D层按HRP扁平序平铺
         TextureRef rankingTileTexture;              // 128x1024，同上

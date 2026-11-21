@@ -33,25 +33,23 @@ void ReSTIRGIPass::Init()
 
     compPipelineInfo.computeShader              = computeShader[2].shader;
     computePipeline[2] = backend->CreateComputePipeline(compPipelineInfo);
-}   
+}
 
-void ReSTIRGIPass::Build(RDGBuilder& builder) 
+void ReSTIRGIPass::Build(RDGBuilder& builder)
 {
-    if( IsEnabled() && 
+    if( IsEnabled() &&
         !EngineContext::Render()->IsPassEnabled(PATH_TRACING_PASS))
     {
-        currentIndex = (currentIndex + 1) % 2;
-
         Extent2D windowExtent = EngineContext::Render()->GetWindowsExtent();
 
         RDGTextureHandle diffuse         = builder.GetTexture("G-Buffer Diffuse/Metallic");
         RDGTextureHandle normal          = builder.GetTexture("G-Buffer Normal/Roughness");
         RDGTextureHandle emission        = builder.GetTexture("G-Buffer Emission");
         RDGTextureHandle specularF0      = builder.GetTexture("G-Buffer Specular F0/Roughness");
+        RDGTextureHandle geometricNormal = builder.GetTexture("G-Buffer Geometric Normal/AO");   
         RDGTextureHandle reprojectionOut = builder.GetTexture("Reprojection Out");
-        RDGTextureHandle outColor        = builder.GetTexture("Noisy HDR Color");
 
-        RDGTextureHandle restirDiffuseColor = builder.GetOrCreateTexture("ReSTIR Diffuse Color") 
+        RDGTextureHandle restirDiffuseColor = builder.GetOrCreateTexture("GI Diffuse Noisy HDR") 
             .Exetent({windowExtent.width, windowExtent.height, 1})
             .Format(EngineContext::Render()->GetHdrColorFormat())
             .ArrayLayers(1)
@@ -61,7 +59,7 @@ void ReSTIRGIPass::Build(RDGBuilder& builder)
             .AllowRenderTarget()
             .Finish(); 
 
-        RDGTextureHandle restirSpecularColor = builder.GetOrCreateTexture("ReSTIR Specular Color") 
+        RDGTextureHandle restirSpecularColor = builder.GetOrCreateTexture("GI Specular Noisy HDR") 
             .Exetent({windowExtent.width, windowExtent.height, 1})
             .Format(EngineContext::Render()->GetHdrColorFormat())
             .ArrayLayers(1)
@@ -71,7 +69,6 @@ void ReSTIRGIPass::Build(RDGBuilder& builder)
             .AllowRenderTarget()
             .Finish();
 
-        // buffer稳态均=UAV：三pass的ReadWrite，稳态由动态记载承接
         RDGBufferHandle resBuffer0 = builder.CreateBuffer("Reservoir Buffer 0")
             .Import(reservoirsBuffer[0].buffer, RESOURCE_STATE_UNORDERED_ACCESS)
             .Finish();
@@ -80,43 +77,25 @@ void ReSTIRGIPass::Build(RDGBuilder& builder)
             .Import(reservoirsBuffer[1].buffer, RESOURCE_STATE_UNORDERED_ACCESS)
             .Finish();
 
-        RDGBufferHandle resBuffer2 = builder.CreateBuffer("Reservoir Buffer 2")
-            .Import(reservoirsBuffer[2].buffer, RESOURCE_STATE_UNORDERED_ACCESS)
-            .Finish();
-
         RDGBufferHandle settingBuf = builder.GetOrCreateBuffer(GetName() + " Setting")
             .Import(restirSettingBuffer.buffer, RESOURCE_STATE_UNORDERED_ACCESS)
             .Finish();
-        RDGBufferHandle reservoirA = currentIndex == 0 ? resBuffer1 : resBuffer2;
-        RDGBufferHandle reservoirB = currentIndex == 0 ? resBuffer2 : resBuffer1;
 
-        setting.combineMode = !(EngineContext::Render()->IsPassEnabled(SVGF_PASS) ||
-                                EngineContext::Render()->IsPassEnabled(NRD_PASS)) ? 0 :
-                               !EngineContext::Render()->IsPassEnabled(RESTIR_DI_PASS) ? 1 : 2;
+        RDGBufferHandle prevReservoir   = resBuffer0;     // temporal 的上帧输入
+        RDGBufferHandle resultReservoir = resBuffer0;     // spatial 输出 = lighting 输入 = 下帧的上帧
+
+        setting.combineMode = EngineContext::Render()->IsPassEnabled(RESTIR_DI_PASS) ? 2 : 1;
         restirSettingBuffer.SetData(setting);
 
-        RDGBufferHandle cardUpdate = builder.GetOrCreateBuffer("Surface Cache Card Update")
-            .Import(EngineContext::RenderResource()->GetCardUpdateBuffer(), RESOURCE_STATE_UNORDERED_ACCESS)
-            .Finish();
-
         RDGComputePassHandle pass0 = builder.CreateComputePass(GetName() + " Temporal Reuse")
-            .PassIndex(currentIndex)
             .RootSignature(rootSignature)
-            .Shaders({computeShader[0].shader})           
-            .ReadWrite(2, SET2_BINDING_MESH_CARD_READBACK, 0, cardUpdate)
-            .Read(2, SET2_BINDING_GBUFFER_DIFFUSE_METALLIC, 0, diffuse)
+            .Shaders({computeShader[0].shader})
             .Read(2, SET2_BINDING_GBUFFER_NORMAL_ROUGHNESS, 0, normal)
             .Read(2, SET2_BINDING_HISTORY_DEPTH, 0, builder.GetTexture("Depth"))
             .Read(2, SET2_BINDING_HISTORY_DEPTH, 1, builder.GetTexture("Previous Depth"), VIEW_TYPE_2D, {})
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 0, builder.GetTexture("Surface Cache Diffuse/Metallic"))
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 1, builder.GetTexture("Surface Cache Normal/Roughness"), VIEW_TYPE_2D, {})
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 2, builder.GetTexture("Surface Cache Emission"), VIEW_TYPE_2D, {})
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 3, builder.GetTexture("Surface Cache Lighting"), VIEW_TYPE_2D, {})
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 4, builder.GetTexture("Surface Cache Depth"), VIEW_TYPE_2D, {})
-            .ReadWrite(2, SET2_BINDING_RESTIR_GI_RESERVOIRS, 0, resBuffer0)
-            .ReadWrite(2, SET2_BINDING_RESTIR_GI_PREV_RESERVOIRS, 0, reservoirA)
-            .Read(2, SET2_BINDING_GBUFFER_EMISSION, 0, emission)                  
-            .Read(2, SET2_BINDING_REPROJECTION_RESULT, 0, reprojectionOut)        
+            .ReadWrite(2, SET2_BINDING_RESTIR_GI_RESERVOIRS, 0, resBuffer1)
+            .ReadWrite(2, SET2_BINDING_RESTIR_GI_PREV_RESERVOIRS, 0, prevReservoir)
+            .Read(2, SET2_BINDING_REPROJECTION_RESULT, 0, reprojectionOut)
             .ReadWrite(2, SET2_BINDING_RESTIR_GI_SETTING, 0, settingBuf)   
             .Execute([&](RDGPassContext context) {
 
@@ -125,23 +104,20 @@ void ReSTIRGIPass::Build(RDGBuilder& builder)
                 command->BindDescriptorSet(EngineContext::RenderResource()->GetPerFrameDescriptorSet(), 0);
                 command->BindDescriptorSet(EngineContext::RenderResource()->GetPoolDescriptorSet(), 1);  
                 command->BindDescriptorSet(context.descriptors[2], 2);
-                command->Dispatch(  Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().width / WIDTH_DOWNSAMPLE_RATE, 16),     
-                                    Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().height / HEIGHT_DOWNSAMPLE_RATE, 16), 
+                command->Dispatch(  Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().width, 16),     
+                                    Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().height, 16), 
                                     1);
             })
             .Finish();
 
         RDGComputePassHandle pass1 = builder.CreateComputePass(GetName() + " Spatial Reuse")
-            .PassIndex(currentIndex)
             .RootSignature(rootSignature)
-            .Shaders({computeShader[1].shader})           
-            .Read(2, SET2_BINDING_HISTORY_DEPTH, 0, builder.GetTexture("Depth"))     
-            .Read(2, SET2_BINDING_GBUFFER_DIFFUSE_METALLIC, 0, diffuse)
+            .Shaders({computeShader[1].shader})
+            .Read(2, SET2_BINDING_HISTORY_DEPTH, 0, builder.GetTexture("Depth"))
             .Read(2, SET2_BINDING_GBUFFER_NORMAL_ROUGHNESS, 0, normal)
-            .Read(2, SET2_BINDING_GBUFFER_EMISSION, 0, emission)
             .ReadWrite(2, SET2_BINDING_RESTIR_GI_SETTING, 0, settingBuf)
-            .ReadWrite(2, SET2_BINDING_RESTIR_GI_RESERVOIRS, 0, resBuffer0)
-            .ReadWrite(2, SET2_BINDING_RESTIR_GI_RESULT_RESERVOIRS, 0, reservoirB)
+            .ReadWrite(2, SET2_BINDING_RESTIR_GI_RESERVOIRS, 0, resBuffer1)
+            .ReadWrite(2, SET2_BINDING_RESTIR_GI_RESULT_RESERVOIRS, 0, resultReservoir)
             .ReadAccelerationStructure(builder.GetBuffer("TLAS Storage"))
             .Execute([&](RDGPassContext context) {
 
@@ -150,27 +126,25 @@ void ReSTIRGIPass::Build(RDGBuilder& builder)
                 command->BindDescriptorSet(EngineContext::RenderResource()->GetPerFrameDescriptorSet(), 0);
                 command->BindDescriptorSet(EngineContext::RenderResource()->GetPoolDescriptorSet(), 1);  
                 command->BindDescriptorSet(context.descriptors[2], 2);
-                command->Dispatch(  Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().width / WIDTH_DOWNSAMPLE_RATE, 16),     
-                                    Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().height / HEIGHT_DOWNSAMPLE_RATE, 16), 
+                command->Dispatch(  Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().width, 16),     
+                                    Math::CeilDivide(EngineContext::Render()->GetWindowsExtent().height, 16), 
                                     1);
             })
             .Finish();
 
         RDGComputePassHandle pass2 = builder.CreateComputePass(GetName() + " Lighting")
-            .PassIndex(currentIndex)
             .RootSignature(rootSignature)
-            .Shaders({computeShader[2].shader})           
+            .Shaders({computeShader[2].shader})
             .Read(2, SET2_BINDING_GBUFFER_DIFFUSE_METALLIC, 0, diffuse)
             .Read(2, SET2_BINDING_GBUFFER_NORMAL_ROUGHNESS, 0, normal)
             .Read(2, SET2_BINDING_GBUFFER_EMISSION, 0, emission)
             .Read(2, SET2_BINDING_GBUFFER_SPECULAR_F0_ROUGHNESS, 0, specularF0)
+            .Read(2, SET2_BINDING_GBUFFER_GEOMETRIC_NORMAL_AO, 0, geometricNormal)
             .ReadWrite(2, SET2_BINDING_RESTIR_GI_SETTING, 0, settingBuf)
-            .ReadWrite(2, SET2_BINDING_RESTIR_GI_RESULT_RESERVOIRS, 0, reservoirB)
-            .ReadWrite(2, SET2_BINDING_FINAL_COLOR, 0, outColor)
+            .ReadWrite(2, SET2_BINDING_RESTIR_GI_RESULT_RESERVOIRS, 0, resultReservoir)
             .Read(2, SET2_BINDING_HISTORY_DEPTH, 0, builder.GetTexture("Depth"))
             .Read(2, SET2_BINDING_HISTORY_DEPTH, 1, builder.GetTexture("Previous Depth"), VIEW_TYPE_2D, {})
             .ReadWrite(2, SET2_BINDING_GI_DIFFUSE_COLOR, 0, restirDiffuseColor)
-            .ReadWrite(2, SET2_BINDING_GI_SPECULAR_COLOR, 0, restirSpecularColor)
             .Execute([&](RDGPassContext context) {       
 
                 RHICommandListRef command = context.command; 
@@ -185,3 +159,4 @@ void ReSTIRGIPass::Build(RDGBuilder& builder)
             .Finish();
     }
 }
+

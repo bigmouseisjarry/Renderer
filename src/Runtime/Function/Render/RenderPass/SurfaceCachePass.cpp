@@ -64,7 +64,7 @@ void SurfaceCachePass::Init()
     }
 }   
 
-void SurfaceCachePass::Build(RDGBuilder& builder) 
+void SurfaceCachePass::Build(RDGBuilder& builder)
 {
     //if (IsEnabled())
     {
@@ -137,18 +137,7 @@ void SurfaceCachePass::Build(RDGBuilder& builder)
             .Read(2, SET2_BINDING_SC_CACHE_EMISSION, 0, emissionTex)
             .ReadWrite(2, SET2_BINDING_SC_CACHE_LIGHTING, 0, lightingTex)
             .Read(2, SET2_BINDING_SC_CACHE_DEPTH, 0, depthTex)
-            .ReadWrite(2, SET2_BINDING_SC_DIRECT_LIGHTING_DISPATCH, 0, directLightingBuf);
-            for(auto& volumeLight : EngineContext::Render()->GetLightManager()->GetVolumeLights())
-            {
-                uint32_t vid = volumeLight->GetVolumeLightID();
-                RDGTextureHandle irr = builder.GetOrCreateTexture("Volume Light Irradiance [" + std::to_string(vid) + "]")
-                    .Import(volumeLight->GetTextres().irradianceTex->texture).Finish();     
-                RDGTextureHandle dep = builder.GetOrCreateTexture("Volume Light Depth [" + std::to_string(vid) + "]")
-                    .Import(volumeLight->GetTextres().depthTex->texture).Finish();
-                pass1.Read(2, SET2_BINDING_VOLUME_LIGHT_IRRADIANCE, vid, irr, VIEW_TYPE_2D, {});
-                pass1.Read(2, SET2_BINDING_VOLUME_LIGHT_DEPTH, vid, dep, VIEW_TYPE_2D, {});
-            }
-            pass1
+            .ReadWrite(2, SET2_BINDING_SC_DIRECT_LIGHTING_DISPATCH, 0, directLightingBuf)
             .Execute([&](RDGPassContext context) {       
                 
                 auto& dispatches = EngineContext::Render()->GetSurfaceCacheManager()->GetDirectLightingDispatches();

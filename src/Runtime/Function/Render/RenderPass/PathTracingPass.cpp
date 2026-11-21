@@ -21,7 +21,7 @@ void PathTracingPass::Init()
     RHIRootSignatureInfo rootSignatureInfo = {};
     rootSignatureInfo.AddEntry(EngineContext::RenderResource()->GetPerFrameRootSignature()->GetInfo())
                      .AddEntry(EngineContext::RenderResource()->GetBindlessRootSignature()->GetInfo())
-.AddEntry(EngineContext::RenderResource()->GetSet2RootSignature()->GetInfo())       //
+                     .AddEntry(EngineContext::RenderResource()->GetSet2RootSignature()->GetInfo())       //
                      .AddPushConstant({sizeof(PathTracingSetting), SHADER_FREQUENCY_RAY_TRACING});
     rootSignature = backend->CreateRootSignature(rootSignatureInfo);
 

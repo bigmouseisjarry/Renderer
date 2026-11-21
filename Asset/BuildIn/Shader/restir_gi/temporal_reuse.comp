@@ -6,30 +6,26 @@
 
 #include "include/common.glsl"
 
-bool RayTraceSurfaceCache(out HitSample hitSample, vec3 worldPos, vec3 worldDir) 
+bool RayTraceHitRadiance(out HitSample hitSample, vec3 worldPos, vec3 worldDir)
 {
-	vec4 lighting;
-	uint hitObjectID;
-    vec4 hitPos;
-    vec3 hitNormal;
+	RayHitSurface hit;
 
-	bool valid = RayQueryHitObject(
-		worldPos, worldPos + normalize(worldDir) * MAX_RAY_TRACING_DISTANCE, 
-		GLOBAL_SETTING.rayTracingOffset,	// 虚拟几何和光追加速结构不一致，做一点偏移 
-		hitObjectID, 
-		hitPos, 
-		hitNormal);
-		
+	bool valid = RayQueryHitSurface(
+		worldPos, worldPos + normalize(worldDir) * MAX_RAY_TRACING_DISTANCE,
+		GLOBAL_SETTING.rayTracingOffset,	// 虚拟几何和光追加速结构不一致，做一点偏移
+		0xFF,
+		hit);
+
 	if(valid)   // 命中物体
 	{
-		bool cacheValid = FetchSurfaceCacheLighting(lighting, hitObjectID, hitPos.xyz, hitNormal);
-		cacheValid = cacheValid && dot(-worldDir, hitNormal) >= 0.0f;	//命中背面
+		bool frontFace = dot(-worldDir, hit.surface.gnormal) >= 0.0f;	//命中背面=无效样本
 
-		hitSample.hitPos = hitPos.xyz;
-		hitSample.hitNormal = hitNormal;
-		hitSample.outRadiance = cacheValid ? lighting.xyz : vec3(0.0f);	
-
-		return cacheValid;
+		hitSample.hitPos = hit.pos;
+		hitSample.hitNormal = hit.surface.gnormal;
+		hitSample.outRadiance = frontFace ?
+			hit.surface.emission + SolveDirectLightingPBS(hit.surface, hit.pos, -normalize(worldDir), GLOBAL_SETTING.rayTracingOffset) :
+			vec3(0.0f);
+		return frontFace;
 	}
 	else		// 天空盒
 	{
@@ -48,28 +44,27 @@ bool RayTraceSurfaceCache(out HitSample hitSample, vec3 worldPos, vec3 worldDir)
 layout (local_size_x = THREAD_SIZE_X, 
 		local_size_y = THREAD_SIZE_Y, 
 		local_size_z = THREAD_SIZE_Z) in;
-void main() 
+void main() // TODO：置信度是个问题，应该是命中点 == 置信度低
 {
     ivec2 pixel     = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 screenPixel = ivec2(pixel.x * WIDTH_DOWNSAMPLE_RATE, pixel.y * HEIGHT_DOWNSAMPLE_RATE);
-    vec2 uv         = ScreenPixToUV(screenPixel); 
+    vec2 uv         = ScreenPixToUV(pixel);
 
-    vec4 gbffer0    = texelFetch(G_BUFFER_DIFFUSE_TRANSPARENT, screenPixel, 0);
-    vec4 gbffer1    = texelFetch(G_BUFFER_NORMAL_SPECF, screenPixel, 0);
-    vec4 gbffer2    = texelFetch(G_BUFFER_EMISSION, screenPixel, 0);
-    vec3 diffuse    = gbffer0.xyz;
-    vec3 normal     = DecodeGBufferNormal(gbffer1.xyz);
-    vec3 emission   = DecodeEmissionRGBM(gbffer2);
+    SurfaceInfo S = DecodeGBuffer(	vec4(0.0f),
+									texelFetch(G_BUFFER_NORMAL_SPECF, pixel, 0),
+									vec4(0.0f),
+									vec4(0.0f),
+									vec4(0.0f),
+									0.0f);
     vec4 worldPos   = DepthToWorld(uv);
-	float depth 	= FetchDepthTex(screenPixel);
+	float depth 	= FetchDepthTex(pixel);
 
     // 半球方向随机生成采样向量，创建新Reservoir //////////////////////////////////
 
-    uint reservoirIndex = ReservoirIndex(pixel);
+    uint reservoirIndex = pixel.y * WINDOW_WIDTH + pixel.x;
     GIReservoir res = NewGIReservoir();
-    RANDSTATE((pixel.y + WINDOW_HEIGHT / HEIGHT_DOWNSAMPLE_RATE) * GLOBAL_SETTING.totalTicks + (pixel.x + WINDOW_WIDTH / WIDTH_DOWNSAMPLE_RATE));
+    BNDSTATE(pixel);    
 
-    if(depth == 1.0f)    // 无效的G-Buffer信息
+    if(depth == 1.0f)   // 没有网格
     {
         RESTIR_GI_RESERVOIRS[reservoirIndex] = res;
         return;
@@ -77,95 +72,35 @@ void main()
 
 	for (int i = 0; i < RESTIR_GI_SETTING.initialSampleCount; i++) 
 	{	
-		vec4 newSample     = UniformSampleHemisphere(vec2(RAND, RAND));     	// 半球均匀采样
-		vec3 L             = normalize(TangentToWorld(newSample.xyz, normal));     
-		float pdf          = newSample.w;															// proposel PDF, 1 / (2 * PI)
-
-		// L = normal;		// 可以用这个法子可视化trace结果
-
-		// vec2 seed           	= vec2(RAND, RAND);
-		// vec3 N              	= normalize(normal); 
-		// vec4 newSample          = CosineSampleHemisphere(seed);                   // 余弦采样
-		// vec3 L           		= normalize(TangentToWorld(newSample.xyz, N));     
-		// float pdf    			= newSample.w;
-
-		// float a2            = pow(roughness, 4) ; 
-		// vec2 seed           = vec2(RAND, RAND);
-		// vec4 newSample      = ImportanceSampleGGX(seed, a2);
-		// vec3 N              = normalize(normal); 
-		// vec3 V              = normalize(CAMERA.pos.xyz - worldPos.xyz);	
-		// vec3 H              = normalize(TangentToWorld(newSample.xyz, N));   //半程向量
-		// float HPDF          = newSample.a;
-		// float VoH           = clamp(dot(V, H), 0.0f, 1.0f);
-		// float pdf           = RayPDFToReflectionRayPDF(VoH, HPDF);
-		// vec3 L              = normalize(2.0 * dot(V, H) * H - V);
-
-
-
+		vec4 newSample     = CosineSampleHemisphere(vec2(SAMPLE, SAMPLE));     			
+		vec3 L             = normalize(TangentToWorld(newSample.xyz, S.normal));
+		float pdf          = newSample.w;															// 源分布, NoL / PI
 
 		HitSample hitSample;
-		bool valid = RayTraceSurfaceCache(hitSample, worldPos.xyz, L); 
-		float pHat = EvaluatePHat(hitSample); 
+		bool valid = RayTraceHitRadiance(hitSample, worldPos.xyz, L);
+		float lum = RGBtoLuminance(hitSample.outRadiance);// p̂=目标分布：样本辐射的亮度luminance
 
-		if(valid) AddSampleToGIReservoir(res, hitSample, pHat, pdf, randState);
+		if(valid) UpdateGIReservoir(res, hitSample, lum, pdf, bndState);
 	}
 	
 	// 时域复用Reservoir //////////////////////////////////
-
-	if (RESTIR_GI_SETTING.temporalReuse != 0)
+	vec4 reprojection = texelFetch(REPROJECTION_RESULT, pixel, 0);
+	if (RESTIR_GI_SETTING.temporalReuse != 0 && reprojection.z >= 0.0f && reprojection.w >= 0.0f)
 	{
-		vec4 reprojection   = texelFetch(REPROJECTION_RESULT, screenPixel, 0);
-		vec2 prevScreen     = reprojection.zw;
-		// 防护：重投影输出含NaN/Inf时ivec2转换是UB，且垃圾坐标会越界读历史reservoir——
-		// 先在float域做全有限性+双边范围校验（原实现只查了x>0）
-		bool valid          = IsFiniteVec3(vec3(prevScreen, 0.0f))
-							&& prevScreen.x > 0.0f && prevScreen.y >= 0.0f
-							&& prevScreen.x < float(WINDOW_WIDTH) && prevScreen.y < float(WINDOW_HEIGHT);
-		ivec2 prevPixel     = ivec2(prevScreen) / ivec2(WIDTH_DOWNSAMPLE_RATE, HEIGHT_DOWNSAMPLE_RATE);
+		ivec2 prevPixel = min(ivec2(reprojection.zw), ivec2(WINDOW_WIDTH - 1, WINDOW_HEIGHT - 1));
+		GIReservoir prevRes = RESTIR_GI_PREV_RESERVOIRS[prevPixel.y * WINDOW_WIDTH + prevPixel.x];
 
-		if(valid)
-		{
-			GIReservoir prevRes = RESTIR_GI_PREV_RESERVOIRS[ReservoirIndex(prevPixel)];
-			if (IsGIReservoirValid(prevRes))	// 防护：坏历史（越界读/反馈毒化）视作无历史
-			{
-				prevRes.numStreamSamples = min(prevRes.numStreamSamples, RESTIR_GI_SETTING.temporalSampleCountMultiplier * res.numStreamSamples);	// 需要设置一个累计采样数的上限
-
-				float newPHat = EvaluatePHat(prevRes.sampl);
-				CombineGIReservoirs(res, prevRes, newPHat, randState);
-			}
-		}
+		RescaleGIReservoir(prevRes, RESTIR_GI_SETTING.temporalSampleCountMultiplier * res.numStreamSamples);
+		UpdateGIReservoir(res, prevRes, 1.0f, bndState);
 	}
 
-	// 防护：只对"持有效采样"（w>0且hitPos有限）的reservoir做可见性射线——空reservoir本就
-	// 无需查询，毒化hitPos会产生无法被BVH剪枝的NaN射线
-	if (RESTIR_GI_SETTING.visibilityReuse != 0 && res.w > 0.0f && IsFiniteVec3(res.sampl.hitPos))
+	if (RESTIR_GI_SETTING.visibilityReuse != 0 && res.lum > 0.0f)
 	{
-		bool shadowed = RayQueryVisibility(worldPos.xyz, res.sampl.hitPos, GLOBAL_SETTING.rayTracingOffset);
-		if (shadowed)
+		if (RayQueryVisibility(worldPos.xyz, res.sampl.hitPos, GLOBAL_SETTING.rayTracingOffset, 0xFF))
 		{
 			CleanGIReservoir(res);
 		}
 	}
 
 	RESTIR_GI_RESERVOIRS[reservoirIndex] = res;
-	// RESTIR_GI_RESULT_RESERVOIRS[reservoirIndex] = res;
-
-
-	// vec3 lighting = vec3(0.0f);
-	// for (int i = 0; i < RESTIR_GI_SETTING.initialSampleCount; i++) 
-	// {	
-	// 	vec4 newSample     = UniformSampleHemisphere(vec2(RAND, RAND));     	// 半球均匀采样
-	// 	vec3 L             = normalize(TangentToWorld(newSample.xyz, normal));     
-	// 	float pdf          = newSample.w;															// proposel PDF, 1 / (2 * PI)
-
-	// 	HitSample hitSample;
-	// 	RayTraceSurfaceCache(hitSample, worldPos.xyz, L); 
-	// 	vec3 N = normalize(normal);
-	// 	float NoL = saturate(dot(N, L));
-		
-	// 	lighting += hitSample.outRadiance * NoL / pdf;
-	// }
-	// res.w = 1.0f;
-	// res.sampl.outRadiance = lighting / RESTIR_GI_SETTING.initialSampleCount;
-	// RESTIR_GI_RESERVOIRS[reservoirIndex] = res;
 }

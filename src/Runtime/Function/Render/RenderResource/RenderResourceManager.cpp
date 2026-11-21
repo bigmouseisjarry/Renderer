@@ -288,7 +288,7 @@ void RenderResourceManager::InitGlobalResources()
                 .AddEntry({1, SET1_BINDING_MESH_CLUSTER, 1, SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_BUFFER})
                 .AddEntry({1, SET1_BINDING_MESH_CLUSTER_GROUP, 1, SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_BUFFER})
                 .AddEntry({1, SET1_BINDING_SKYBOX_IBL, 2, SHADER_FREQUENCY_ALL, RESOURCE_TYPE_TEXTURE_CUBE})
-                .AddEntry({1, SET1_BINDING_STBN, 64, SHADER_FREQUENCY_ALL, RESOURCE_TYPE_TEXTURE})
+                // 三段⑥退役：SET1_BINDING_STBN（64×纹理数组）随STBN链路删除
                 .AddEntry({1, SET1_BINDING_MATERIAL, 1, SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_BUFFER})
                 .AddEntry({1, SET1_BINDING_LIGHT, 1, SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_BUFFER})
                 .AddEntry({1, SET1_BINDING_MESH_CARD, 1, SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_BUFFER})
@@ -357,14 +357,7 @@ void RenderResourceManager::InitGlobalResources()
         .AddEntry({2, SET2_BINDING_FINAL_COLOR,                   1,   SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})    
         .AddEntry({2, SET2_BINDING_DI_DIFFUSE_COLOR,              1,   SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})   
         .AddEntry({2, SET2_BINDING_DI_SPECULAR_COLOR,             1,   SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})   
-        // DDGI域 31-37（原DDGI b32-38）
-        .AddEntry({2, SET2_BINDING_DDGI_TRACE_ALBEDO_METALLIC,    1,   SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})
-        .AddEntry({2, SET2_BINDING_DDGI_TRACE_NORMAL_ROUGHNESS,   1,   SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})
-        .AddEntry({2, SET2_BINDING_DDGI_TRACE_EMISSION,           1,   SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})
-        .AddEntry({2, SET2_BINDING_DDGI_TRACE_POSITION,           1,   SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})
-        .AddEntry({2, SET2_BINDING_DDGI_RADIANCE,                 1,   SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})
-        .AddEntry({2, SET2_BINDING_DDGI_IRRADIANCE,               1,   SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})
-        .AddEntry({2, SET2_BINDING_DDGI_DEPTH,                    1,   SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})
+        // DDGI域 31-37 已退役（刀③DDGI退役；池表条目随shader声明消失移除）
         // 后处理通用域 38-44（通用IO=角色槽：槽共享、资源按边逐pass换绑）
         .AddEntry({2, SET2_BINDING_IN_COLOR,                 2,     SHADER_FREQUENCY_ALL, RESOURCE_TYPE_TEXTURE})       
         .AddEntry({2, SET2_BINDING_OUT_COLOR,                1,     SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})    
@@ -440,7 +433,12 @@ void RenderResourceManager::InitGlobalResources()
         .AddEntry({2, SET2_BINDING_RESTIR_DI_GBUFFER_EMISSION,   1,  SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})
         .AddEntry({2, SET2_BINDING_RESTIR_DI_GBUFFER_SPECF0,     1,  SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})
         .AddEntry({2, SET2_BINDING_TILE_LIGHTS,                  1,  SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_BUFFER})
-        .AddEntry({2, SET2_BINDING_BIN_LIGHT_MASKS,              1,  SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_BUFFER});   // 已退役空条目
+        .AddEntry({2, SET2_BINDING_BIN_LIGHT_MASKS,              1,  SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_BUFFER})    // 已退役空条目
+        // 太阳直射SIGMA域 104-107（b-1/b-2刀+107变体刀）
+        .AddEntry({2, SET2_BINDING_SUN_DIRECT_COLOR,             1,  SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE})
+        .AddEntry({2, SET2_BINDING_SUN_DIRECT_TEX,               1,  SHADER_FREQUENCY_ALL, RESOURCE_TYPE_TEXTURE})
+        .AddEntry({2, SET2_BINDING_SUN_SHADOW_DENOISED,          1,  SHADER_FREQUENCY_ALL, RESOURCE_TYPE_TEXTURE})
+        .AddEntry({2, SET2_BINDING_SUN_TRANSLUCENCY,             1,  SHADER_FREQUENCY_ALL, RESOURCE_TYPE_RW_TEXTURE});
 
     set2RootSignature = EngineContext::RHI()->CreateRootSignature(set2Info);
 
@@ -485,16 +483,11 @@ void RenderResourceManager::InitGlobalResources()
 
         multiFrameResource.velocityTexture = std::make_shared<Texture>(
             TEXTURE_TYPE_2D,
-            FORMAT_R32G32_SFLOAT,
+            FORMAT_R16G16B16A16_SFLOAT,  // 刀A：R32G32→RGBA16F（带宽/显存零差），z=viewZ深度差喂NRD 2.5D路径
             Extent3D(windowExtent.width, windowExtent.height, 1),
             1, 1, std::initializer_list<QueueType>{ QUEUE_TYPE_GRAPHICS, QUEUE_TYPE_COMPUTE });
 
-        for (uint32_t i = 0; i < 64; i++)
-        {
-            multiFrameResource.stbnTexture[i] = std::make_shared<Texture>(
-                "Asset/BuildIn/Texture/stbn/stbn_scalar_2Dx1Dx1D_128x128x64x1_" + std::to_string(i) + ".png",
-                FORMAT_R8G8B8A8_UNORM);
-        }
+        // 三段⑥退役（11-09）：stbnTexture×64加载循环随STBN链路删除（png文件留在Asset/BuildIn/Texture/stbn/不动）
 
         // Sobol-BND组3：Heitz原版LUT的CSV无损转PNG；必须显式UNORM——单路径构造器默认SRGB，解码会毁整数
         multiFrameResource.sobolTexture = std::make_shared<Texture>(
@@ -643,15 +636,6 @@ void RenderResourceManager::InitGlobalResources()
             .index = 0,
             .resourceType = RESOURCE_TYPE_RW_BUFFER,
             .buffer = multiFrameResource.meshClusterGroupBuffer.buffer});
-
-        for (uint32_t i = 0; i < 64; i++)
-        {
-            resource.poolDescriptorSet->UpdateDescriptor({
-                .binding = SET1_BINDING_STBN,
-                .index = i,
-                .resourceType = RESOURCE_TYPE_TEXTURE,
-                .textureView = multiFrameResource.stbnTexture[i]->textureView });
-        }
 
         // Sobol-BND组3：三张LUT常驻（texelFetch直读，采样器无关）
         resource.poolDescriptorSet->UpdateDescriptor({

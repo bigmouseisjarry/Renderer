@@ -66,16 +66,11 @@ void main()
 	float transmittance = transmittance(worldPosNoDitter.xyz, worldNearPos.xyz, SETTING.attenuationFactor);	//计算穿透率就不加抖动了
 
 	{
-		uint lightCount, binBit;
-		uint entryStart	= FetchLightTileEntries(WorldToNDC(worldPos).xyz, lightCount, binBit);
-
-		for(uint i = 0u; i < lightCount; i++)
+		// 11-06宏化=BegineLocalLightsLoop形态（body经pointLight别名桥零改动）
+		BegineLocalLightsLoop(WorldToNDC(worldPos).xyz, worldPos.xyz);
 		{
-			uint entry = TILE_LIGHTS.words[entryStart + i];
-			if((entry & binBit) == 0u)	continue;
-			uint lightID = entry >> 24;
-
-			LightStructGPU pointLight = LIGHTS.slot[lightID];
+			LightStructGPU pointLight = light_;
+			uint lightID = lightID_;
 
 			vec3 L 											= normalize(pointLight.position_range.xyz - worldPos.xyz);
 			float VoL 										= dot(V, L);
@@ -84,7 +79,7 @@ void main()
 			scattering *= pointLight.geometry.y;
 
 			float pointDistance = length(worldPos.xyz - pointLight.position_range.xyz.xyz);
-			float pShadow = RtPointShadow(lightID, worldPos);    
+			float pShadow = light.castShadow ? RTShadow(light.end, worldPos, 0.0f) : 1.0f;
 			//float pShadow = 1.0f;
 
 			float attenuation   = PointLightFalloff(pointDistance, pointLight.position_range.w);
@@ -96,8 +91,9 @@ void main()
 			accumulateColor += radiance * scattering * SETTING.scatteringIntencity;
 			//accumulateColor += pointShadow * attenuation;
 			//accumulateColor += pointShadow;
-			}
 		}
+		EndLocalLightsLoop;
+	}
 
 	// 平行光源
 	if(LIGHTS.lightSetting.directionalLightCnt != 0)
@@ -110,7 +106,7 @@ void main()
 		if(SETTING.isotropic == 0) scattering 	= henyeyGreensteinPhase(SETTING.henyeyGreensteinG, VoL);
 		scattering *= dirLight.geometry.y;
 
-		float dirShadow = RtDirectionalShadow(worldPos, GLOBAL_SETTING.rayTracingOffset);    
+		float dirShadow = LightCastShadow(dirLight) ? RTShadow(worldPos.xyz + L * MAX_RAY_TRACING_DISTANCE, worldPos, GLOBAL_SETTING.rayTracingOffset) : 1.0f;
 
         vec3 radiance = dirShadow *           //辐射率 = 阴影值 * 光强 * 颜色
                         dirLight.radiance_type.rgb;     

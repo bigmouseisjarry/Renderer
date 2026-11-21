@@ -6,7 +6,7 @@
 #include "include/common.glsl"
 
 layout(push_constant) uniform SSSRSetting {
-    int mode;
+    int UseHiz;
     int maxMip;
     int startMip;
     int endMip;
@@ -21,8 +21,6 @@ layout(push_constant) uniform SSSRSetting {
 
     int enableSkybox;
 	int reflectionOnly;
-    int visualizeHitUV;
-    int visualizeHitMask;
 
 } SETTING;
 
@@ -38,24 +36,23 @@ void main()
     vec2 uv             = ScreenPixToUV(pixel);
 
 	// 采样G Buffer信息 ////////////////////////////////////////////////////////////////////////////////////
-
     float depth = FetchDepthTex(pixel);
+    vec4 worldPos = DepthToWorld(uv); 
     if(depth == 1.0f)
     {
-        imageStore(SSSR_RESOLVE, pixel, vec4(0.0f) );
+        imageStore(SSSR_RESOLVE, pixel, vec4(0.0f));
         return;
     }
 
-    vec4 gbffer0    = texelFetch(G_BUFFER_DIFFUSE_TRANSPARENT, pixel,0);
-    vec4 gbffer1    = texelFetch(G_BUFFER_NORMAL_SPECF, pixel,0);
-    vec4 gbfferF0   = texelFetch(G_BUFFER_SPECULAR_F0_ROUGHNESS, pixel,0);
-    vec3 diffuse    = gbffer0.xyz;               //写入端已预乘(1-m)
-    float specF     = gbffer1.a;                 //虹彩标志：F直用烘焙F0跳过Schlick（BRDF比率归一化时F=白）
-    vec3 normal     = DecodeGBufferNormal(gbffer1.xyz);
-    float roughness = max(gbfferF0.w, 0.05f);
-    vec4 worldPos   = DepthToWorld(uv);  // 从UV重建的世界坐标会有一些精度误差，不算大
+    SurfaceInfo S = DecodeGBuffer(texelFetch(G_BUFFER_DIFFUSE_TRANSPARENT, pixel, 0),
+                                  texelFetch(G_BUFFER_NORMAL_SPECF, pixel, 0),
+                                  vec4(0.0f),
+                                  vec4(0.0f),
+                                  texelFetch(G_BUFFER_SPECULAR_F0_ROUGHNESS, pixel, 0),
+                                  0.0f);
+    S.roughness = max(S.roughness, 0.05f);   
 
-    if(roughness > SETTING.maxRoughness)
+    if(S.roughness > SETTING.maxRoughness)
     {
         imageStore(SSSR_RESOLVE, ivec2(pixel.xy), vec4(0.0f));
         return;
@@ -63,115 +60,62 @@ void main()
 
     // 光照参数计算 //////////////////////////////////
  
-	vec3 N          = normalize(normal);                        //法线
+	vec3 N          = normalize(S.normal);                      //法线
 	vec3 V          = normalize((CAMERA.pos - worldPos).xyz);	//视线
-    vec3 R          = normalize(reflect(-V, N));                //反射
-
-    vec3 F0             = gbfferF0.rgb;   //G-Buffer直存的F0（虹彩材质为染色后的烘焙值）
-    float NoV           = Saturate(dot(N, V));
-    float coneTangent   = Lerp(0, roughness * (1 - SETTING.importanceSampleBias), NoV * sqrt(roughness)); //锥体追踪，没搞明白，暂时抄的
+    float NoV       = Saturate(dot(N, V));
 
 	// 本帧结果////////////////////////////////////////////////////////////////////////////////////
 
-    RANDSTATE(pixel.y * GLOBAL_SETTING.totalTicks + pixel.x);
-    vec2 noise = vec2(RAND, RAND);
-    mat2 ditterRotation = mat2(noise.x, noise.y, -noise.x, -noise.y);
+    BNDSTATE(pixel);   
 
-    vec4 accumulatedColor = vec4(0.0f);
-    float accumulatedDist = 0.0f;
+    int   sampleCount = S.roughness < 0.2f ? 4 : 12;
+    float sampleRadius = S.roughness < 0.2f ? 1.0f : 3.0f;
+    // 光滑面固定十字邻域：排水直通段（r<0.025）无RELAX时域兜底，蓝噪声帧间轮换邻域会晃动
+    // （移动相机时远处光滑面上下晃、停稳后TAA收敛——2026-11-10画面实锤）；粗糙段走RELAX可轮换
+    const ivec2 FIXED_CROSS[4] = ivec2[4](ivec2(1,0), ivec2(-1,0), ivec2(0,1), ivec2(0,-1));
+
+    vec3  colorSum  = vec3(0.0f);
+    float distSum   = 0.0f;
     float weightSum = 0.0f;
 
-    //  TODO 根据粗糙度选择采样数目
-    // ivec2 deltaUV[21] = {ivec2(0, 0), 
-    //                     ivec2(-1, 0), ivec2(1, 0), ivec2(0, 1), ivec2(0, -1),
-    //                     ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1),
-    //                     ivec2(-2, -1), ivec2(-2, 0), ivec2(-2, 1), ivec2(2, -1),ivec2(2, 0), ivec2(2, 1), 
-    //                     ivec2(-1, -2), ivec2(0, -2), ivec2(1, -2), ivec2(-1, 2), ivec2(0, 2), ivec2(1, 2)}; 
-
-    int minIndex = 4;
-    int maxIndex = 12;
-    if(roughness < 0.2f) 
-    {
-        minIndex = 0;
-        maxIndex = 3;
-    }
-    ivec2 deltaUV[13] =  {  ivec2(-1, 0), ivec2(1, 0), ivec2(0, 1), ivec2(0, -1),
-                            ivec2(-2.0, -2.0), ivec2(0.0, -2.0), ivec2(2.0, -2.0), 
-                            ivec2(-2.0, 0.0), ivec2(0.0, 0.0), ivec2(2.0, 0.0), 
-                            ivec2(-2.0, 2.0), ivec2(0.0, 2.0), ivec2(2.0, 2.0)};
-    for(int i = minIndex; i <= maxIndex; i++)
+    for(int i = 0; i < sampleCount; i++)
     { 
 
-        ivec2 neighburTex   = pixel.xy + ivec2(round(ditterRotation * deltaUV[i]));
+        vec2 offset = (S.roughness < 0.2f) ?
+            vec2(FIXED_CROSS[i]) :
+            UniformSampleDisk(vec2(SAMPLE, SAMPLE)) * sampleRadius;
+        ivec2 neighburTex   = ivec2(clamp(pixel.x + int(offset.x), 0, int(WINDOW_WIDTH) - 1),
+                                    clamp(pixel.y + int(offset.y), 0, int(WINDOW_HEIGHT) - 1));
 
+        // .xyz = 命中点世界坐标（miss=天空远点） .w = 该方向GGX名义pdf（早退守卫=0）
         vec4 traceResult    = imageLoad(SSSR_HIT_RESULT, neighburTex);
+        // .rgb = 命中点朝本像素方向的出射辐射（沿线守恒=本像素沿L的入射）；miss=按粗糙度的预滤波天
         vec4 traceColor     = imageLoad(SSSR_HIT_COLOR, neighburTex);
-        float hitPdf        = imageLoad(SSSR_PDF, neighburTex).x;
-        float hitMask       = traceResult.w;
-        vec2 hitUV          = traceResult.xy;   
-        // float hitDepth      = traceResult.z;    //traceResult.z != fetchDepth
 
-        vec4 hitColor = vec4(0.0f);
-        float hitDist = 0.0f;
-        float weight = 0.0f;
-        if(SETTING.mode == 0)
-        {
-            vec4 hitPos         = DepthToWorld(hitUV);
-            hitDist             = length(hitPos.xyz - worldPos.xyz);
-            vec3 L              = normalize(hitPos.xyz - worldPos.xyz);
+        float hitDist       = length(traceResult.xyz - worldPos.xyz);
+        vec3 L              = normalize(traceResult.xyz - worldPos.xyz);
+        float hitPdf        = traceResult.w;
+        if(!(hitPdf > 0.0f)) continue;   // 哨兵弃权：trace早退/奇异样本(pdf哨兵0或NaN/INF——NaN任何比较为false，!>0即拦)
 
-            float localBRDF     = ResolveBRDF(vec3(1.0f), roughness, F0, specF, N, V, L).specular.x;
-            weight              = max(localBRDF / max(1e-5, hitPdf) * dot(N, L), 1e-3);    // 权重推导 https://zhuanlan.zhihu.com/p/689424019
+        // 不能提前把内容乘进权重里面，不然的话会影响权重占比
+        vec3  brdfW = PBS(PBS_SPECULAR, S, L, vec3(1.0f), V) * dot(N, L);
+        float w     = max(RGBtoLuminance(brdfW) / max(1e-3, hitPdf), 1e-3);
 
-            // 采样使用伪cone tracing，预先滤波颜色缓冲，然后根据粗糙度，追踪距离等估计采样mip
-            float radius        = coneTangent * length(hitUV - uv);
-            float mip           = clamp(log2(radius * WINDOW_WIDTH), 0, 6);
-            hitColor            = textureLod(sampler2D(IN_COLOR_PYRAMID, SAMPLER[0]), hitUV, mip); 
-
-            if(hitMask == 2.0f)  // 被遮挡的情况，当作黑色单独处理
-            {
-                hitColor = vec4(0.0f);
-                hitMask = 1.0f;
-                weight = 1.0f;
-            }
-        }
-        else if(SETTING.mode == 1 || SETTING.mode == 2)
-        {
-            vec4 hitPos         = traceResult;
-            hitDist             = length(hitPos.xyz - worldPos.xyz);
-            vec3 L              = normalize(hitPos.xyz - worldPos.xyz);
-            
-            float localBRDF     = ResolveBRDF(vec3(1.0f), roughness, F0, specF, N, V, L).specular.x;
-            weight              = max(localBRDF / max(1e-3, hitPdf) * dot(N, L), 1e-3);
-
-            hitColor            = traceColor;
-        }
-
-        accumulatedColor    += vec4(ToneMap(max(hitColor.rgb, 0.0f)), hitMask) * weight; 
-        accumulatedDist     += hitDist * weight;
-        weightSum           += weight;
+        colorSum    += ToneMap(traceColor.rgb) * w;
+        distSum     += hitDist * w;
+        weightSum   += w;
     }
-    accumulatedColor        = accumulatedColor / weightSum;
-    accumulatedColor        = vec4(InverseToneMap(accumulatedColor.xyz), accumulatedColor.w);
-    accumulatedDist         = accumulatedDist / weightSum;
-    if(roughness < 0.025)
-        accumulatedDist *= -1.0f;    // 粗糙度过低的标记一下，无需使用NRD降噪
-  
-    // 之后的部分和镜面反射IBL完全一致，用半球radiance采样加权（在SSR里使用射线寻找，cone tracing也是类似的），乘以预积分部分
-    vec3 kS = FresnelSchlickRoughness(NoV, F0, roughness); 
-    vec3 kD = 1.0 - kS;
 
-    vec2 brdf = texture(sampler2D(BRDF_LUT, SAMPLER[0]), vec2(NoV, 1.0 - roughness)).rg;    // 纹理UV是反的！！
+    vec3  avgColor = InverseToneMap(colorSum / weightSum);
+    float distAvg  = distSum / weightSum;
+    if(S.roughness < 0.025) distAvg *= -1.0f;    // 干净镜面无需NRD降噪——dist标负=combine排水信号（直通DI终值）
+
+    vec3 kS = FresnelSchlickRoughness(NoV, S.F0, S.roughness);
+    vec2 brdf = texture(sampler2D(BRDF_LUT, SAMPLER[0]), vec2(NoV, 1.0 - S.roughness)).rg;    // 纹理UV是反的！！
     brdf = pow(brdf, vec2(1.0/2.2));      //gamma矫正
 
-    vec3 reflection = accumulatedColor.xyz * accumulatedColor.w;               
-    if(SETTING.enableSkybox != 0) 
-        reflection += PreFilteredReflection(R, roughness, SKYBOX_IBL[1], SAMPLER[0]).rgb * (1 - accumulatedColor.w);	//没有trace到的就按天空盒处理？没有做可见性测试，会漏光
-
-    vec3 specularColor  = reflection * (kS * brdf.x + brdf.y);
-    vec4 currentColor   = vec4(specularColor, accumulatedDist); 
+    vec4 currentColor   = vec4(avgColor * (kS * brdf.x + brdf.y), distAvg);
 
 	// 输出结果////////////////////////////////////////////////////////////////////////////////////
-
     imageStore(SSSR_RESOLVE, ivec2(pixel.xy), currentColor );
 }

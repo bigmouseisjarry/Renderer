@@ -64,10 +64,5 @@ void main()
     if(SETTING.mode == 6)   color.xyz = vec3(momentHistoryLength.xy, 0.0f);
     if(SETTING.mode == 7)   color.xyz = vec3(momentHistoryLength.z / 100.0f);
 
-    vec4 baseColor = vec4(0.0f);
-    if(SETTING.denoisedOnly == 0)
-    {
-        baseColor = imageLoad(OUT_COLOR, pixel);
-    }
-    imageStore(OUT_COLOR, pixel, color + baseColor);
+    imageStore(OUT_COLOR, pixel, vec4(color.xyz, 1.0f));
 }
