@@ -70,6 +70,17 @@ public:
         // 布局动态记载制：import的布局种子权威——调用点Import声明退役为首见兜底。
         // 与signals同代际同语义：他槽在飞帧的记录，其值在下帧wait该帧signals后即为真实
         std::vector<RHIResourceState> final_states;
+
+        // buffer半边同款：上帧末区间终态（[from,to)字节区间×state，区间列恒0铺到buffer末尾）。
+        // 动机=跨帧AS WAW缺口：buffer旧tracker单态量且不回灌终态→恒BUILD下帧首读不到上帧AS终态
+        // →同态WAW可见性屏障漏发。频率不入账（种子ALL保守，与纹理final_states同规）
+        struct BufferFinalRange
+        {
+            uint32_t from = 0;
+            uint32_t to = 0;
+            RHIResourceState state = RESOURCE_STATE_UNDEFINED;
+        };
+        std::vector<BufferFinalRange> buffer_final_ranges;    // 仅buffer记录非空；纹理记录留空
     };
     const ResourceSyncRecord* find_resource_sync(const void* key) const
     {

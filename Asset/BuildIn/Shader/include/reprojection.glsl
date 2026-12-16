@@ -43,25 +43,25 @@ bool CheckPlaneDistance(vec3 pos, vec3 prevPos, vec3 normal)
     return distance > PLANE_DISTANCE;           
 }
 
-bool CheckObjectId(uint objectID, uint prevObjectID)
+bool CheckObjectId(uint primitiveInstanceID, uint prevObjectID)
 {
-    return objectID != prevObjectID;    
+    return primitiveInstanceID != prevObjectID;    
 }
 
 bool HistoryIsValid(ivec2 pixel, ivec2 textureSize,
                     vec3 currentPos, vec3 prevPos, 
                     vec3 normal, vec3 prevNormal, 
-                    uint objectID, uint prevObjectID)
+                    uint primitiveInstanceID, uint prevObjectID)
 {
     if (CheckOutOfFrame(pixel, textureSize))                return false;   // 坐标超出屏幕范围 
-    if (CheckObjectId(objectID, prevObjectID))              return false;   // 不是同一个物体
+    if (CheckObjectId(primitiveInstanceID, prevObjectID))              return false;   // 不是同一个物体
     if (CheckPlaneDistance(currentPos, prevPos, normal))    return false;   // 前帧位置距离当前位置所在平面距离过大
     if (CheckNormal(normal, prevNormal))                    return false;   // 法线差异过大
 
     return true;
 }
 
-bool Reproject(in ivec2 pixel, in vec2 motion, in uint objectID, in vec3 normal,
+bool Reproject(in ivec2 pixel, in vec2 motion, in uint primitiveInstanceID, in vec3 normal,
                in utexture2D prevObjectIdTex, in texture2D prevNormalTex, in texture2D prevColorTex, in texture2D prevMomentsTex,
                out vec3 historyColor, out vec2 historyMoments, out float historyLength)
 {
@@ -102,7 +102,7 @@ bool Reproject(in ivec2 pixel, in vec2 motion, in uint objectID, in vec3 normal,
                                 neighborPixel, textureSize,
                                 worldPos, prevPos, 
                                 normal, prevNormal, 
-                                objectID, prevObjectID);
+                                primitiveInstanceID, prevObjectID);
 
         valid = valid || neighborValid[i];
     }
@@ -138,7 +138,7 @@ bool Reproject(in ivec2 pixel, in vec2 motion, in uint objectID, in vec3 normal,
 
 void Reproject(in ivec2 pixel, 
                in vec2 motion,
-               in uint objectID,
+               in uint primitiveInstanceID,
                in vec3 normal,
                in utexture2D prevObjectIdTex,
                in texture2D prevNormalTex,
@@ -178,7 +178,7 @@ void Reproject(in ivec2 pixel,
                                 neighborPixel, textureSize,
                                 worldPos, prevPos, 
                                 normal, prevNormal, 
-                                objectID, prevObjectID);
+                                primitiveInstanceID, prevObjectID);
 
         if(pixelValid && length(neighborUV - historyUV) < distance)
         {

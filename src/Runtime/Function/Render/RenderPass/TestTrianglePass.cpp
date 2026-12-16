@@ -41,7 +41,7 @@ void TestTrianglePass::Build(RDGBuilder& builder)
 
         RDGTextureHandle outColor = builder.GetOrCreateTexture("Final LDR Color")
             .Exetent({extent.width, extent.height, 1})
-            .Format(FORMAT_R8G8B8A8_UNORM)
+            .Format(EngineContext::Render()->GetHdrColorFormat())   // 12-07实验：与PostProcessing声明对齐（16F）
             .ArrayLayers(1)
             .MipLevels(1)
             .MemoryUsage(MEMORY_USAGE_GPU_ONLY)

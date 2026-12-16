@@ -70,7 +70,7 @@ void main()
 			vec4 neighborWorldPos = DepthToWorld(randNeighborUV);
 
 			float neighborDepth = FetchDepthTex(randNeighborPixel);
-			if(neighborDepth == 1.0f)
+			if(neighborDepth > 0.99999f)
 				continue;
 
 			// 几何相似性检测

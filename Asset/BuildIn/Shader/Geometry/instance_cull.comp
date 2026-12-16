@@ -1,0 +1,80 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+// 帧首剔除链刀3：C层——GPU compute逐实例视锥+上帧HZB遮挡→紧凑票据{B行号,A行号}。
+// 一工作组=一参测primitive（派发表b135一行），线程跨步遍历A行实例区间；
+// 票据发射=atomicAdd(meta.ticketCount)无序（设计内，消费侧无序消费）；饱和门=本视图票据窗（行ticketCap）。
+// 上帧HiZ跨帧（lagged单遍，新实例默认可见v1）=EmitDrawPass同款"Depth Max"；
+// sky域force旗标绕测（恒可见——SKY不入屏空分支的现行账本语义在票据链的镜像）
+// ★期2多视图：测试输入从CAMERA/DEPTH_PYRAMID[1]硬编码（单视图退化形）→VIEW_REGISTRY.rows[viewId]
+//   （UE 5.8.4对照：FPackedView载荷+全管线一个HZB+阴影视图HZB=nullptr纯视锥ShadowSetup.cpp:2695）；
+//   票据窗分址=tickets[view.ticketBase+slot]（主视图区[0,B账本容量)全额档=单视图期行为零回归）；
+//   per-view计数器=CULL_META.meta.ticketCount[viewId]族（UI回读喂点=PassWidget三兄弟）
+#include "include/common.glsl"
+
+layout(push_constant) uniform PrimitiveCullSetting {
+
+    uint primitiveCount;            // 工作组数=参测primitive数（CPU每帧烙）
+    uint viewId;                    // ★期2多视图：本段视图下标
+    uint disableOcclusionCulling;
+    uint disableFrustrumCulling;
+
+} SETTING;
+
+#define THREAD_SIZE_X 64
+#define THREAD_SIZE_Y 1
+#define THREAD_SIZE_Z 1
+layout (local_size_x = THREAD_SIZE_X,
+        local_size_y = THREAD_SIZE_Y,
+        local_size_z = 1) in;
+void main()
+{
+    uint wid = gl_WorkGroupID.x;
+    if(wid >= SETTING.primitiveCount) return;
+
+    const ViewDataRow view = VIEW_REGISTRY.rows[SETTING.viewId];    // ★期2：本段视图行（视锥/相机基础/票据窗）
+
+    PrimitiveCullEntry entry = PRIMITIVE_CULL_LIST.entries[wid];
+    PrimitiveRow comp = PRIMITIVES.primitives[entry.primitiveID];		// A行（资产局部球+实例区间地址票）
+
+    bool forceVisible = (entry.flags & 0x1u) != 0u;
+
+    // ★RT票据化刀：RT视图（bit1）按rtCard过滤——0xFFFFFFFF=无RT表示→本组件全实例不参RT票据
+    // （UE HasRayTracingRepresentation→Exclude同位：过滤在gather侧第一道闸RayTracing.cpp:1344；
+    //   传统caseA/sky/RT注册未定的组件=INVALID=零票据）
+    if((view.flags & 0x2u) != 0u && comp.rtCard == 0xFFFFFFFFu) return;
+
+    for(uint i = gl_LocalInvocationID.x; i < comp.numInstances; i += THREAD_SIZE_X)
+    {
+        uint primitiveInstanceID = comp.instanceOffset + i;
+        PrimitiveInstanceRow inst = PRIMITIVE_INSTANCES.instances[primitiveInstanceID];				// B行（world矩阵已合成，刀1瘦身后语义）
+
+        // 刀1球推导同款：资产局部球(A行)×实例世界矩阵
+        BoundingSphere worldSphere = SphereTransform(comp.sphere, inst.model);
+
+        // ★RT票据化刀：bit2=禁视锥（行自描述旗，RT视图=全量保守）——短路折进测试（禁=恒过）
+        bool frustumTest = (view.flags & 0x4u) != 0u || FrustumIntersectSphere(view.frustum, worldSphere);
+        bool occlusionTest = true;
+        if((view.flags & 0x1u) != 0u) occlusionTest = OcclusionCull(	//遮蔽剔除使用前一帧的深度缓冲Hiz（lagged单遍）
+                                                                        // ★期2：hasHZB旗标门（阴影视图=0→纯视锥/RT视图=0→零遮挡测试，UE同款）
+            worldSphere,
+            view.pos.xyz, view.view, view.proj, view.near,
+            DEPTH_PYRAMID[1], SAMPLER[3]);
+
+        if(!forceVisible)		// 失败计数（票据=1案判别仪表：视锥杀/遮挡杀/循环未跑三分；★期2 per-view域）
+        {
+            if(!frustumTest) atomicAdd(CULL_META.meta.frustumFail[SETTING.viewId], 1u);
+            if(!occlusionTest) atomicAdd(CULL_META.meta.occlusionFail[SETTING.viewId], 1u);
+        }
+
+        bool frustumVisible = forceVisible || frustumTest || (SETTING.disableFrustrumCulling != 0);
+        bool occlusionVisible = forceVisible || occlusionTest || (SETTING.disableOcclusionCulling != 0);
+
+        if(frustumVisible && occlusionVisible)
+        {
+            uint slot = atomicAdd(CULL_META.meta.ticketCount[SETTING.viewId], 1u);
+            if(slot < view.ticketCap)				// 饱和门：本视图票据窗越档=尾部丢弃（主视图=B账本容量）
+                CULL_TICKETS.tickets[view.ticketBase + slot] = CullTicket(primitiveInstanceID, entry.primitiveID);
+        }
+    }
+}

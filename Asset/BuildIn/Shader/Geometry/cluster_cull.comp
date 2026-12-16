@@ -1,0 +1,215 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "include/common.glsl"
+
+// ★12-14更名：traversal.comp→cluster_cull.comp（旧NaniteTraversalPass→ClusterCullPass——走树=簇级真剔除，cull语义保留）。
+// v2刀2-2d：Nanite树遍历（fanout4森林，UE NaniteHierarchyTraversal/NaniteClusterCulling语义直翻，v1形态）
+//   · ★帧首剔除链刀5：实例段改吃C层票据（b109瞬态名单/b113簇名单双退役）——
+//     票据→A行（钥匙1=nanite资源行号→资产表；表1票=binTableOffset/mask）→列快筛→段根循环→走树
+//     （簇段逻辑原样）。一线程一票据，局部栈DFS（树深~10×fanout4；实例数×根数×节点数百量级）
+//   · 两级LOD测试（UE环形区间选层）：
+//       节点槽: x ≤ LODScale×UniformScale×maxParentLODError   （x=球近边视距世界单位——越小越近；"够近本层被需要"）
+//       簇级:   xc > LODScale×UniformScale×cluster.lodError    （"够远本簇误差可接受"；不满足=让更细层接管）
+//     LODScale = 0.5×proj[1][1]×screenHeight / maxPixelsPerEdge（UE FPackedView::UpdateLODScales直翻）
+//   · 输出=DGC真tri契约（★DGC-1 execset形态：stream行32B=a{执行集管线下标,真实tri数×3,1,0}+
+//     b{infos槽,0,0,0}——管线是行数据；行数=CLUSTER_DGC_META.count单计数器原子累加，
+//     单Execute覆盖全槽）+旁表三列{primitiveInstanceID,clusterID,materialID}（★刀5扩列：材质=表2配方随簇烙定，
+//     FetchMaterialID覆盖域链退役；execSet=配方簇管线执行集——循环2 RegisterClusterPipeline烙定）
+//   · ★12-15 j退役：旧"2d-5多槽"（契约数组元素=pass实例下标j）消亡——"同C产出×N产出"经用户裁定
+//     无活客户（多灯/split-screen乘法轴归视图行；多PSO材质=流内多行）；契约数组写目标=[0]恒定
+//     （跨pass分址=各pass独立descriptor set承担）
+//   · ★刀6：簇级遮挡=上帧HiZ接入（OcclusionCull球测试，UE NaniteCullingCommon HZB直翻）——
+//     OCCLUSION_POST（当帧HZB捞回误剔的两段制后段）留挂账
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform TraversalSetting {
+
+    uint instanceCount;            // ★刀5：合成派发上界=C层primitiveInstanceCount（CPU基线；GPU真值=meta.ticketCount[viewId]守卫）
+    uint viewId;                   // ★期2多视图：C层视图段（注册表行+票据窗+per-view计数器寻址；现=0主视图）
+    uint binCol;                   // ★刀5：表1列号（BinColOfMeshPass映射；列快筛+判决cell寻址）
+                                   // ★12-15 j退役：slotIndex字段删除（"元素=pass实例下标j"合同消亡，契约数组写目标=[0]恒定）
+
+} SETTING;
+
+// —— UE GetProjectedEdgeScales的x分量直翻（NaniteClusterCulling.usf:237-278）：
+// 返回球近边视距（世界单位）——越小=越近=屏幕上越大（反比代理）；近平面穿插防御同UE
+// ★期2：视图参数显式入参（旧CAMERA硬编码退役——视点/朝向/近平面来自注册表行）
+float ProjectedEdgeScaleMin(vec3 viewPos, vec3 viewFront, float viewNear, vec3 worldCenter, float radius)
+{
+    vec3 c = worldCenter - viewPos;          // 视点系
+    float Z = dot(viewFront, c);
+    float X = sqrt(max(0.0f, dot(c, c) - Z * Z));
+    float DistToTSq = dot(c, c) - radius * radius;
+    float DistToT = sqrt(max(0.0f, DistToTSq));
+    float ScaleToUnit = dot(c, c) > 0.0f ? 1.0f / dot(c, c) : 0.0f;
+
+    float By = (radius * X + DistToT * Z) * ScaleToUnit;
+    float Ty = (-radius * X + DistToT * Z) * ScaleToUnit;
+
+    float ZNear = viewNear;
+    float H = ZNear - Z;
+    if(DistToTSq < 0.0f || By * DistToT < ZNear)
+    {
+        float Bx = max(X - sqrt(max(0.0f, radius * radius - H * H)), 0.0f);
+        By = ZNear * inversesqrt(Bx * Bx + ZNear * ZNear);
+    }
+    if(DistToTSq < 0.0f || Ty * DistToT < ZNear)
+    {
+        float Tx = X + sqrt(max(0.0f, radius * radius - H * H));
+        Ty = ZNear * inversesqrt(Tx * Tx + ZNear * ZNear);
+    }
+
+    float MinZ = max(Z - radius, ZNear);
+    if(Z + radius > ZNear)
+        return MinZ * Ty;
+    return 0.0f;
+}
+
+// 页地址行字段偏移（字节；C++ NaniteClusterAddress 148B对齐——boxMax@32/boxMin@44/sphere@56/lodError@72/
+// matRange0.materialID@92）
+#define NANITE_ADDR_SPHERE       56
+#define NANITE_ADDR_LOD_ERROR    72
+#define NANITE_ADDR_MAT0         96
+
+void main()
+{
+    // ★刀5：票据守卫（越界线程静默）——派发上界=C层primitiveInstanceCount（CPU基线），真值=meta.ticketCount[viewId]
+    if(gl_GlobalInvocationID.x >= CULL_META.meta.ticketCount[SETTING.viewId]) return;   // ★期2：per-view计数器
+
+    // ★期2：本段视图行（视锥/LOD刻度/视点/票据窗——CAMERA硬编码单视图退化形退役）
+    const ViewDataRow view = VIEW_REGISTRY.rows[SETTING.viewId];
+
+    // C层票据{B行号,A行号}→A行（钥匙1+表1票）——★期2票据窗分址
+    const CullTicket ticket = CULL_TICKETS.tickets[view.ticketBase + gl_GlobalInvocationID.x];
+    const PrimitiveRow comp = PRIMITIVES.primitives[ticket.primitiveID];
+
+    // 钥匙1分流（与合成CS互斥对偶）：INVALID=传统组件（emit_draw.comp领地）
+    if(comp.naniteResourceEntry == 0xFFFFFFFFu) return;
+    // 列快筛：本pass栏对该组件无判决=零工作（sky/forward槽遍历nanite票据的早退阀）
+    if((comp.meshPassMask & (1u << SETTING.binCol)) == 0u) return;
+
+    // 资产表行（RNM上传期烙死）：全局根种子+根数（根=空间树根，非段——段轴正位刀12-12）
+    const NaniteAssetRow asset = NANITE_ASSET_TABLE.rows[comp.naniteResourceEntry];
+
+    // （薄顶盖选举/清零已退役12-05刀b：喂数生产者=TLASUpdatePass内rt_cut两CS——
+    //   一卡一工作组结构消灭多写者，bit31选举机制随之失效）
+
+    mat4 model = FetchModel(ticket.primitiveInstanceID);    // B行世界变换（票据primitiveInstanceID=objectID同语义）
+    float uniformScale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));
+    if(uniformScale <= 0.0f) uniformScale = 1.0f;
+
+    float lodScale = view.lodScale;   // ★期2：LOD刻度=注册表行CPU烙定（0.5×|proj[1][1]|×屏高/maxPixelsPerEdge；
+                                      //   ★11-23结案的Y翻转防御在烙定侧保留；阴影视图拷主视图=UE SetCullingViewOverrides同款）
+
+    // 局部栈DFS（fanout4×深~10；64槽富余，溢出截断防炸）——逐根循环。
+    // ★段轴正位刀（12-12用户定谳）：根=空间树根≠段——cell不按根下标查（旧实现串段根因：
+    //   单段模型段0唯一侥幸对上；scene 257段模型根r≠段r=材质互换）。cell迁叶端按簇头
+    //   自身段号查（range.materialID=资产级Section下标，NanitePage.h:34）
+    const uint STACK_SIZE = 64;
+    uint stack[STACK_SIZE];
+    for(uint r = 0; r < asset.rootCount && r < MAX_SECTION_COUNT_PER_COMPONENT; r++)
+    {
+        uint stackTop = 0;
+        stack[stackTop++] = asset.roots[r];
+
+        while(stackTop > 0)
+        {
+            NaniteHierarchyNode node = NANITE_HIERARCHY_NODES.slot[stack[--stackTop]];
+
+            for(uint s = 0; s < NANITE_HIERARCHY_FANOUT; s++)
+            {
+                if(node.slotType[s] == NANITE_HIERARCHY_SLOT_DISABLED) continue;
+
+                vec4 sphere = node.lodBounds[s];       // 模型空间（摊平烘焙）
+                vec3 worldCenter = (model * vec4(sphere.xyz, 1.0f)).xyz;
+                float worldRadius = sphere.w * uniformScale;
+
+                // 视锥（球测试，复用intersection.glsl；★期2：注册表行六平面）
+                BoundingSphere worldSphere;
+                worldSphere.centerRadius = vec4(worldCenter, worldRadius);
+                if(!FrustumIntersectSphere(view.frustum, worldSphere)) continue;
+
+                // 节点槽测试：太远（本层不需要——更粗层接管）则跳过
+                float x = ProjectedEdgeScaleMin(view.pos.xyz, view.front.xyz, view.near, worldCenter, worldRadius);
+                if(x > lodScale * uniformScale * node.maxParentLODError[s]) continue;
+
+                if(node.slotType[s] == NANITE_HIERARCHY_SLOT_LEAF)
+                {
+                    for(uint i = 0; i < node.numChildren[s]; i++)
+                    {
+                        uint packed = NANITE_HIERARCHY_ATTACHED.slot[node.childRef[s] + i];
+                        uint page = packed >> 16;
+                        uint clusterInPage = packed & 0xFFFF;
+
+                        // 解页取地址行（raw u32流；页头自描述基址）
+                        uint pageBase = page * (128 * 1024 / 4);
+                        uint tableOffset = NANITE_PAGES.byte[pageBase + 1];
+                        uint rowU32 = pageBase + (tableOffset + clusterInPage * 136) / 4;
+
+                        vec3 cCenter = vec3(
+                            uintBitsToFloat(NANITE_PAGES.byte[rowU32 + 14]),
+                            uintBitsToFloat(NANITE_PAGES.byte[rowU32 + 15]),
+                            uintBitsToFloat(NANITE_PAGES.byte[rowU32 + 16]));
+                        float cRadius = uintBitsToFloat(NANITE_PAGES.byte[rowU32 + 17]);
+                        float cError = uintBitsToFloat(NANITE_PAGES.byte[rowU32 + 18]);
+
+                        vec3 cWorld = (model * vec4(cCenter, 1.0f)).xyz;
+                        float cWorldRadius = cRadius * uniformScale;
+
+                        // 簇级测试（UE SmallEnoughToDraw语义）：太近（xc ≤ 阈值）→跳过，让更细层接管；够远才保留本簇
+                        float xc = ProjectedEdgeScaleMin(view.pos.xyz, view.front.xyz, view.near, cWorld, cWorldRadius);
+                        if(xc <= lodScale * uniformScale * cError) continue;
+
+                        // ★刀6（UE NaniteCullingCommon HZB直翻·12-12重裁定）：簇级遮挡=上帧HiZ（lagged单遍，
+                        //   与C层实例遮挡同语义）——包围球投影→屏幕AABB→按矩形尺寸选mip→5tap HZB max→最近深比较。
+                        //   UE本尊=CULLING_PASS_OCCLUSION_MAIN（上帧HZB）+OCCLUSION_POST（当帧HZB捞回误剔）两段制；
+                        //   POST捞回留挂账（v1 lagged=新可见簇延迟一帧，与C层一致）。软光栅vis路线已撤销
+                        //   （UE软光栅=着色vis buffer服务，不承担遮挡——geometry源码考古定案）
+                        BoundingSphere occlSphere;
+                        occlSphere.centerRadius = vec4(cWorld, cWorldRadius);
+                        if((view.flags & 0x1u) != 0u &&                          // ★期2：hasHZB旗标门（阴影视图=0→纯视锥，UE同款）
+                           !OcclusionCull(occlSphere,
+                                          view.pos.xyz, view.view, view.proj, view.near,
+                                          DEPTH_PYRAMID[1], SAMPLER[3])) continue;
+
+                        // ★段轴正位（12-12定谳）：cell按簇头自身段号查（ranges[0].materialID=u32[24]（byte96），
+                        //   资产级Section下标=表1块段轴同编号空间——树根下标≠段号（串段案根因）。
+                        //   段超判决块容量=按INVALID弃（260容量刀后理论不触）
+                        const uint clusterSection = NANITE_PAGES.byte[rowU32 + 24];
+                        if(clusterSection >= MAX_SECTION_COUNT_PER_COMPONENT) continue;
+                        const uint cell = BIN_VERDICT_TABLE.cells[comp.binTableOffset + SETTING.binCol * MAX_SECTION_COUNT_PER_COMPONENT + clusterSection];
+                        if(cell == 0xFFFFu) continue;   // 本pass栏不要此段（段级政策，迁自根级）
+                        const BinRecipe recipe = BIN_RECIPE_TABLE.recipes[cell];   // 材质/簇管线执行集（循环2每帧重填自愈）
+
+                        // ★DGC-1 execset形态：cmd=执行集管线下标（★刀5：配方簇管线执行集——循环2烙定，
+                        //  旧名单cmd域退役）。行=2×uvec4对齐文法token偏移：字节0=EXECUTION_SET(执行集下标)
+                        //  字节4=pad | 字节8起=VkDrawIndirectCommand{vertexCount@8, instanceCount@12,
+                        //  firstVertex@16, firstInstance@20}
+                        // （12-03哑火案：按P0时代[DRAW@0]摆字段=off-by-4，驱动读到instanceCount=0静默零绘制）
+                        const uint pipeIndex = recipe.execSet;
+
+                        // ★压档饱和门（12-03，16384）：rawSlot=原始计数（可超档，诊断/看门狗源）；过门者各贡献
+                        // execCount=1 → execCount=min(count,CAP) 构造保证≤档位；行/infos/firstInstance三处同用
+                        // rowSlot（过门集合的双射下标——乱序到达不影响，每行恰好写一次）
+                        const uint rawSlot = atomicAdd(CLUSTER_DGC_META[0].count, 1u);   // ★12-15 j退役：写目标=[0]恒定（原SETTING.slotIndex）
+                        if (rawSlot < MAX_DGC_SEQUENCE_CAP)
+                        {
+                            const uint rowSlot = atomicAdd(CLUSTER_DGC_META[0].execCount, 1u);
+                            // 行自描述（12-13侧表退役刀）：三钥匙塞32B自由格（gen文法只认@0 EXECUTION_SET+
+                            // @8-24 DRAW token，@4/@24/@28=驱动不碰的自由格）——vert按gl_InstanceIndex=rowSlot
+                            // 自索引行格（b13只读视图）；侧表（旧b14写/12B条目）随搬空退役
+                            CLUSTER_DRAW_COMMANDS[0].rows[2 * rowSlot + 0] = uvec4(pipeIndex, recipe.materialID, NANITE_PAGES.byte[rowU32 + 3] * 3u, 1u);
+                            CLUSTER_DRAW_COMMANDS[0].rows[2 * rowSlot + 1] = uvec4(0u, rowSlot, ticket.primitiveInstanceID, packed);
+                        }
+                    }
+                }
+                else
+                {
+                    if(stackTop < STACK_SIZE) stack[stackTop++] = node.childRef[s];
+                }
+            }
+        }
+    }
+}

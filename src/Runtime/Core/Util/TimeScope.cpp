@@ -51,6 +51,8 @@ float TimeScope::GetSeconds()
 
 void TimeScopes::PushScope(std::string name)
 {
+    std::lock_guard<std::mutex> lock(mutex);    // UAF刀(12-07)：与帧尾Clear互斥
+
     std::shared_ptr<TimeScope> newScope = std::make_shared<TimeScope>();
     newScope->name = name;
     newScope->depth = depth;
@@ -66,7 +68,9 @@ void TimeScopes::PushScope(std::string name)
 
 void TimeScopes::PopScope()
 {
-    if(runningScopes.empty()) 
+    std::lock_guard<std::mutex> lock(mutex);    // UAF刀(12-07)：与帧尾Clear互斥
+
+    if(runningScopes.empty())
     {
         LOG_FATAL("Time scope popping is not valid!");
         return;
@@ -81,11 +85,15 @@ void TimeScopes::PopScope()
     if(depth == 0) end = std::max(end, scope->GetEndTime());
 }
 
-void TimeScopes::Clear() 
-{ 
+void TimeScopes::Clear()
+{
+    std::lock_guard<std::mutex> lock(mutex);    // UAF刀(12-07)：与worker的Push/Pop互斥
+
     scopes.clear();
     runningScopes = {};
-    depth = 0; 
+    depth = 0;
+    begin = std::chrono::steady_clock::now();   // 补齐原"重建对象"语义（构造同款now()），防end跨帧max残留
+    end = begin;
 };
 
 bool TimeScopes::Valid() 
@@ -95,6 +103,8 @@ bool TimeScopes::Valid()
 
 const std::vector<std::shared_ptr<TimeScope>>& TimeScopes::GetScopes()
 {
+    std::lock_guard<std::mutex> lock(mutex);    // UAF刀(12-07)：depth读取与worker互斥
+
     if(depth != 0) LOG_FATAL("Time scope recording is not complete!");
     return scopes;
 }

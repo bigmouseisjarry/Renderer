@@ -6,10 +6,5 @@ Shader::Shader(const std::string& path, ShaderFrequency frequency, const std::st
 , frequency(frequency)
 , entry(entry)
 {
-    OnLoadAsset();
-}
-
-void Shader::OnLoadAsset()
-{
     shader = EngineContext::RenderResource()->GetOrCreateRHIShader(path, frequency, entry);
 }

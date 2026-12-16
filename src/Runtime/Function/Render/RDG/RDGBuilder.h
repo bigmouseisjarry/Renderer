@@ -137,6 +137,10 @@ public:
     // buffer侧暂保留声明制（纹理侧已改布局动态记载，见上）：buffer无布局维度，声明撒谎风险
     //（如"Cluster Draw Infos"类稳态注释）可用同配方迁移——registry记录加单state字段
     RDGBufferBuilder& Import(RHIBufferRef buffer, RHIResourceState initState, bool firstFrameUndefined = true);
+    // AS代理节点一站式导入——storage buffer由tlas自取
+    // （GetStorageBuffer），依赖锚+初始态+AS句柄一次声明；调用方不再经meshManager转手取buffer
+    //（定义在RDGBuilder.cpp：body需完整类型，头文件只有前向声明）
+    RDGBufferBuilder& AccelerationStructure(RHITopLevelAccelerationStructureRef tlas, RHIResourceState initState, bool firstFrameUndefined = true);
     RDGBufferBuilder& Size(uint32_t size);
     RDGBufferBuilder& MemoryUsage(MemoryUsage memoryUsage);
     RDGBufferBuilder& AllowVertexBuffer();
@@ -165,11 +169,13 @@ public:
     RDGRenderPassBuilder& PassIndex(uint32_t x = 0, uint32_t y = 0, uint32_t z = 0);        // 给一个index设置函数方便给Execute传参
     RDGRenderPassBuilder& RootSignature(RHIRootSignatureRef rootSignature);                 // 若提供根签名未提供描述符，使用池化创建
     RDGRenderPassBuilder& Shaders(std::initializer_list<RHIShaderRef> shaders);
-    // 仅服务NRD set0/1
+
     RDGRenderPassBuilder& Read(uint32_t set, uint32_t binding, uint32_t index, RDGTextureHandle texture, TextureViewType viewType = VIEW_TYPE_2D, TextureSubresourceRange subresource = {});
     RDGRenderPassBuilder& ReadWrite(uint32_t set, uint32_t binding, uint32_t index, RDGTextureHandle texture, TextureViewType viewType = VIEW_TYPE_2D, TextureSubresourceRange subresource = {});
     RDGRenderPassBuilder& Read(uint32_t set, uint32_t binding, uint32_t index, RDGBufferHandle buffer, uint32_t offset = 0, uint32_t size = 0);
     RDGRenderPassBuilder& ReadWrite(uint32_t set, uint32_t binding, uint32_t index, RDGBufferHandle buffer, uint32_t offset = 0, uint32_t size = 0);
+    RDGRenderPassBuilder& ReadAccelerationStructure(uint32_t set, uint32_t binding, RDGBufferHandle buffer);   // 描述符AS读边（显式槽位；反射条目仍作type/frequency对账）
+    RDGRenderPassBuilder& ReadAccelerationStructure(RDGBufferHandle buffer);   // 纯屏障AS读边（虚拟边不填槽；原NoDescriptor正名
     RDGRenderPassBuilder& Color(uint32_t binding, RDGTextureHandle texture,
                                 AttachmentLoadOp load = ATTACHMENT_LOAD_OP_DONT_CARE, 
                                 AttachmentStoreOp store = ATTACHMENT_STORE_OP_DONT_CARE, 
@@ -185,8 +191,7 @@ public:
     
     RDGRenderPassBuilder& Read(RDGBufferHandle buffer);                        // 图外buffer读取（shader读类别）
     RDGRenderPassBuilder& Read(RDGTextureHandle texture);                      // 图外纹理采样（per-frame set等）
-    RDGRenderPassBuilder& ReadIndirect(RDGBufferHandle buffer);                // 间接命令buffer（DrawIndirect固定功能抓取，与GPU Culling的间接buffer产出状态对齐）
-    RDGRenderPassBuilder& ReadAccelerationStructure(RDGBufferHandle buffer);   // ray query读AS
+    RDGRenderPassBuilder& ReadIndirect(RDGBufferHandle buffer);                // 间接命令buffer（DrawIndirect固定功能抓取，与Emit Draw的间接buffer产出状态对齐）
     RDGRenderPassBuilder& Execute(const RDGPassExecuteFunc& execute);
     RDGRenderPassBuilder& AddFlag(const RDGPassFlags flag);
 
@@ -216,23 +221,25 @@ public:
     RDGComputePassBuilder& PassIndex(uint32_t x = 0, uint32_t y = 0, uint32_t z = 0);        // 给一个index设置函数方便给Execute传参
     RDGComputePassBuilder& RootSignature(RHIRootSignatureRef rootSignature);                 // 若提供根签名未提供描述符，使用池化创建
     RDGComputePassBuilder& Shaders(std::initializer_list<RHIShaderRef> shaders);
+    
+    //仅服务于NRD
     RDGComputePassBuilder& ReadBuffer(uint32_t set, uint32_t binding, uint32_t index, RDGBufferHandle buffer, uint32_t offset = 0, uint32_t size = 0, ResourceType type = RESOURCE_TYPE_UNIFORM_BUFFER);
     RDGComputePassBuilder& ReadTexture(uint32_t set, uint32_t binding, uint32_t index, RDGTextureHandle texture, TextureViewType viewType = VIEW_TYPE_2D, TextureSubresourceRange subresource = {});
     RDGComputePassBuilder& ReadWriteTexture(uint32_t set, uint32_t binding, uint32_t index, RDGTextureHandle texture, TextureViewType viewType = VIEW_TYPE_2D, TextureSubresourceRange subresource = {});
     
-    // 反射驱动描述符边——type/frequency由.Shaders()反射条目回填并校验
     RDGComputePassBuilder& Read(uint32_t set, uint32_t binding, uint32_t index, RDGTextureHandle texture, TextureViewType viewType = VIEW_TYPE_2D, TextureSubresourceRange subresource = {});
     RDGComputePassBuilder& ReadWrite(uint32_t set, uint32_t binding, uint32_t index, RDGTextureHandle texture, TextureViewType viewType = VIEW_TYPE_2D, TextureSubresourceRange subresource = {});
     RDGComputePassBuilder& Read(uint32_t set, uint32_t binding, uint32_t index, RDGBufferHandle buffer, uint32_t offset = 0, uint32_t size = 0);
     RDGComputePassBuilder& ReadWrite(uint32_t set, uint32_t binding, uint32_t index, RDGBufferHandle buffer, uint32_t offset = 0, uint32_t size = 0);
-    RDGComputePassBuilder& AddFlag(const RDGPassFlags flag);
+    RDGComputePassBuilder& ReadAccelerationStructure(uint32_t set, uint32_t binding, RDGBufferHandle buffer);   // 描述符AS读边（显式槽位）
 
     RDGComputePassBuilder& Read(RDGBufferHandle buffer);
     RDGComputePassBuilder& Read(RDGTextureHandle texture);
     RDGComputePassBuilder& ReadIndirect(RDGBufferHandle buffer);
-    RDGComputePassBuilder& ReadAccelerationStructure(RDGBufferHandle buffer);
+    RDGComputePassBuilder& ReadAccelerationStructure(RDGBufferHandle buffer);   // 纯屏障AS读边（原NoDescriptor正名
 
     RDGComputePassBuilder& Execute(const RDGPassExecuteFunc& execute);
+    RDGComputePassBuilder& AddFlag(const RDGPassFlags flag);
 
     RDGComputePassHandle Finish()
     {
@@ -260,18 +267,21 @@ public:
     RDGRayTracingPassBuilder& PassIndex(uint32_t x = 0, uint32_t y = 0, uint32_t z = 0);        // 给一个index设置函数方便给Execute传参
     RDGRayTracingPassBuilder& RootSignature(RHIRootSignatureRef rootSignature);                 // 若提供根签名未提供描述符，使用池化创建
     RDGRayTracingPassBuilder& Shaders(std::initializer_list<RHIShaderRef> shaders);
+    
     RDGRayTracingPassBuilder& Read(uint32_t set, uint32_t binding, uint32_t index, RDGTextureHandle texture, TextureViewType viewType = VIEW_TYPE_2D, TextureSubresourceRange subresource = {});
     RDGRayTracingPassBuilder& ReadWrite(uint32_t set, uint32_t binding, uint32_t index, RDGTextureHandle texture, TextureViewType viewType = VIEW_TYPE_2D, TextureSubresourceRange subresource = {});
     RDGRayTracingPassBuilder& Read(uint32_t set, uint32_t binding, uint32_t index, RDGBufferHandle buffer, uint32_t offset = 0, uint32_t size = 0);
     RDGRayTracingPassBuilder& ReadWrite(uint32_t set, uint32_t binding, uint32_t index, RDGBufferHandle buffer, uint32_t offset = 0, uint32_t size = 0);
+    RDGRayTracingPassBuilder& ReadAccelerationStructure(uint32_t set, uint32_t binding, RDGBufferHandle buffer);   // 描述符AS读边（显式槽位）
+    RDGRayTracingPassBuilder& WriteAccelerationStructure(uint32_t set, uint32_t binding, RDGBufferHandle buffer);  // AS写边（描述符形态：生产边声明消费槽位）
+    RDGRayTracingPassBuilder& WriteAccelerationStructure(RDGBufferHandle buffer);                                  // AS写边（纯屏障形态）
 
-    RDGRayTracingPassBuilder& Read(RDGBufferHandle buffer);
+    RDGRayTracingPassBuilder& Read(RDGBufferHandle buffer);                    // 图外buffer读取（shader读类别）
     RDGRayTracingPassBuilder& Read(RDGTextureHandle texture);                  // 图外纹理采样（如阴影图）
     RDGRayTracingPassBuilder& ReadIndirect(RDGBufferHandle buffer);
-    RDGRayTracingPassBuilder& ReadAccelerationStructure(RDGBufferHandle buffer);
-    RDGRayTracingPassBuilder& Write(RDGBufferHandle buffer, RHIResourceState state = RESOURCE_STATE_UNORDERED_ACCESS);
+    RDGRayTracingPassBuilder& ReadAccelerationStructure(RDGBufferHandle buffer); // 纯屏障AS读边（原NoDescriptor正名
+    
     RDGRayTracingPassBuilder& AddFlag(const RDGPassFlags flag);
-
     RDGRayTracingPassBuilder& Execute(const RDGPassExecuteFunc& execute);
 
     RDGRayTracingPassHandle Finish()

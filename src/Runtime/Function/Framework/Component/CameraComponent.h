@@ -3,7 +3,6 @@
 #include "Component.h"
 #include "Core/Math/BoundingBox.h"
 #include "Core/Math/Math.h"
-#include "Core/Serialize/Serializable.h"
 #include "Function/Render/RenderResource/RenderStructs.h"
 
 class CameraComponent : public Component
@@ -77,18 +76,5 @@ private:
 	void InputMove(float deltaTime);
 
 	void UpdateMatrix();
-
-private:
-    BeginSerailize()
-    SerailizeBaseClass(Component)
-	// SerailizeEntry(yaw)
-    // SerailizeEntry(pitch)
-    SerailizeEntry(fovy)
-	SerailizeEntry(aspect)
-    SerailizeEntry(near)
-	SerailizeEntry(far)
-    EndSerailize
-
-	EnableComponentEditourUI()
 };
 

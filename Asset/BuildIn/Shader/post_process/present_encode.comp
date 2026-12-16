@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+
+#include "include/common.glsl"
+
+// 12-07透光实验刀：present收口=精确sRGB编码。此前链路全程raw（ACES直上屏无encode），
+// UI bleed无encode曲线放大=透光感弱的根因（NRD=FP16 linear经compositor encode上屏）。
+// 场景：encode(T)替代T直出=阴影/中间调变亮（对齐NRD场景处理）；UI控件色=encode(decode(c))=c恒等不变。
+#define THREAD_SIZE_X 16
+#define THREAD_SIZE_Y 16
+#define THREAD_SIZE_Z 1
+layout (local_size_x = THREAD_SIZE_X,
+		local_size_y = THREAD_SIZE_Y,
+		local_size_z = THREAD_SIZE_Z) in;
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	vec3 c = texelFetch(PRESENT_LINEAR_IN, pixel, 0).xyz;
+
+	// 精确IEC sRGB编码（max钳负值防pow NaN；>1由rgba8 store自然钳位）
+	vec3 encoded = mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+
+	imageStore(PRESENT_ENCODED_OUT, pixel, vec4(encoded, 1.0f));
+}

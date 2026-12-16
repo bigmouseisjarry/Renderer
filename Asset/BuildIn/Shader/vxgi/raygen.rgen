@@ -35,7 +35,7 @@ void main()
 	float tmax = 2 * (halfVoxelSize + 2 * tmin);			// 短距离trace
 	for(int i = 0; i < 6; i++)
 	{
-		RAY_PAYLOAD.objectID = 0;
+		RAY_PAYLOAD.primitiveInstanceID = 0;
 		RAY_PAYLOAD.normal = vec3(0.0);
 		RAY_PAYLOAD.albedo = vec4(0.0);
 		RAY_PAYLOAD.worldPos = vec3(0.0);
@@ -56,11 +56,9 @@ void main()
 			0               				// payload (location = 0)
 		);
 
-		vec4 lighting = vec4(0.0f);
-		bool valid = FetchSurfaceCacheLighting(lighting, RAY_PAYLOAD.objectID, RAY_PAYLOAD.worldPos, RAY_PAYLOAD.normal);	// 用surface cache的光照结果
-
 		ivec3 texCoord = FetchClipmapSampleCoord(clipmapLevel, worldPos, i);
-		//imageStore(VXGI_CLIPMAP, texCoord, RAY_PAYLOAD.albedo);
-		imageStore(VXGI_CLIPMAP, texCoord, valid ? lighting : vec4(0.0f));
+		// SC退役：原FetchSurfaceCacheLighting→clipmap间接光写入，VXGI参考保留路径随SC退役
+		imageStore(VXGI_CLIPMAP, texCoord, vec4(0.0f));
+
 	}
 }

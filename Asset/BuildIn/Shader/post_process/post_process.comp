@@ -121,5 +121,9 @@ void main()
 		finalColor = currColor;
 	}
 
-	imageStore(POSTPROCESS_OUT, pixel, vec4(finalColor, 1.0f));
+	// 12-07透光实验刀：Final LDR改写线性域（精确sRGB decode）=NRD FP16形态——present_encode收口
+	// encode后屏上场景=encode(decode(T))=T逐字节复原；UI在linear域混合获compositor同款bleed放大。
+	// disabled旁路直通HDR原始值：decode+encode=恒等，debug view显示不变。
+	vec3 linearColor = mix(finalColor / 12.92, pow((finalColor + 0.055) / 1.055, vec3(2.4)), step(vec3(0.0031308), finalColor));
+	imageStore(POSTPROCESS_OUT, pixel, vec4(linearColor, 1.0f));
 }

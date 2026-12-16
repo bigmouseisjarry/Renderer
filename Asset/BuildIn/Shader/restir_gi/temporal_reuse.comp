@@ -64,7 +64,7 @@ void main() // TODO：置信度是个问题，应该是命中点 == 置信度低
     GIReservoir res = NewGIReservoir();
     BNDSTATE(pixel);    
 
-    if(depth == 1.0f)   // 没有网格
+    if(depth > 0.99999f)   // 没有网格（阈值化同gi_merge：skybox舍入ε）
     {
         RESTIR_GI_RESERVOIRS[reservoirIndex] = res;
         return;

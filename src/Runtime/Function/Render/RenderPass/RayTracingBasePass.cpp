@@ -16,12 +16,16 @@ void RayTracingBasePass::Init()
     sbtInfo.AddRayGenGroup(rayGenShader.shader);
     sbtInfo.AddHitGroup(closestHitShader.shader, nullptr, nullptr);
     sbtInfo.AddMissGroup(rayMissShader.shader);
+    // v2SBT hit区铺record（容量+payload来自RT域manager），管线创建后注册回manager收payload喂数
+    auto rayTraceManager = EngineContext::Render()->GetRayTraceManager();
+    sbtInfo.hitRecordCount       = rayTraceManager->GetRTRecordCapacity();
+    sbtInfo.hitRecordPayloadSize = sizeof(RTRecordRow);
     RHIShaderBindingTableRef sbt = EngineContext::RHI()->CreateShaderBindingTable(sbtInfo);
 
     RHIRootSignatureInfo rootSignatureInfo = {};
     rootSignatureInfo.AddEntry(EngineContext::RenderResource()->GetPerFrameRootSignature()->GetInfo())
                      .AddEntry(EngineContext::RenderResource()->GetBindlessRootSignature()->GetInfo())
-                     .AddEntry(EngineContext::RenderResource()->GetSet2RootSignature()->GetInfo())       
+                     .AddEntry(EngineContext::RenderResource()->GetSet2RootSignature()->GetInfo())
                      .AddPushConstant({sizeof(RayTracingBaseSetting), SHADER_FREQUENCY_RAY_TRACING});
     rootSignature = backend->CreateRootSignature(rootSignatureInfo);
 
@@ -29,6 +33,7 @@ void RayTracingBasePass::Init()
     pipelineInfo.rootSignature              = rootSignature;
     pipelineInfo.shaderBindingTable         = sbt;
     rayTracingPipeline   = backend->CreateRayTracingPipeline(pipelineInfo);
+    rayTraceManager->RegisterRayTracingPipeline(rayTracingPipeline);
 }   
 
 void RayTracingBasePass::Build(RDGBuilder& builder) 
@@ -37,21 +42,11 @@ void RayTracingBasePass::Build(RDGBuilder& builder)
     {
         RDGTextureHandle outColor = builder.GetTexture("Noisy HDR Color");
 
-      
-        RDGBufferHandle cardUpdate = builder.GetOrCreateBuffer("Surface Cache Card Update")
-            .Import(EngineContext::RenderResource()->GetCardUpdateBuffer(), RESOURCE_STATE_UNORDERED_ACCESS)
-            .Finish();
-
         RDGRayTracingPassHandle pass = builder.CreateRayTracingPass(GetName())
             .RootSignature(rootSignature)
             .Shaders({rayGenShader.shader, rayMissShader.shader, closestHitShader.shader})   
-            .ReadWrite(2, SET2_BINDING_MESH_CARD_READBACK, 0, cardUpdate)
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 0, builder.GetTexture("Surface Cache Diffuse/Metallic"))
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 1, builder.GetTexture("Surface Cache Normal/Roughness"), VIEW_TYPE_2D, {})
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 2, builder.GetTexture("Surface Cache Emission"), VIEW_TYPE_2D, {})
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 3, builder.GetTexture("Surface Cache Lighting"), VIEW_TYPE_2D, {})
-            .Read(2, SET2_BINDING_SURFACE_CACHE, 4, builder.GetTexture("Surface Cache Depth"), VIEW_TYPE_2D, {})
-            .ReadAccelerationStructure(builder.GetBuffer("TLAS Storage"))      // 依赖TLAS Update的产出（虚拟边，不绑定描述符；RT读AS）
+            // 原MESH_CARD_READBACK写戳+5张atlas读边——本pass保留为RT调试视口参考（mode0-4），考古见1daa5b3
+            .ReadAccelerationStructure(2, SET2_BINDING_TLAS, builder.GetBuffer("TLAS Storage"))      // 依赖TLAS Update的产出（虚拟边，不绑定描述符；RT读AS）
             .ReadWrite(2, SET2_BINDING_RTB_A, 0, outColor)
             .Execute([&](RDGPassContext context) {       
 

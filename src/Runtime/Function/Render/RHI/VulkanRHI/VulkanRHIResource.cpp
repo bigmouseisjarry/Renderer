@@ -543,6 +543,28 @@ VulkanRHIBuffer::VulkanRHIBuffer(const RHIBufferInfo& info, VulkanRHIBackend& ba
     }
     
     //vmaMapMemory(VmaAllocator  _Nonnull allocator, VmaAllocation  _Nonnull allocation, void * _Nullable * _Nonnull ppData)
+    {
+        char autoName[96];
+        if(info.size >= 1024ull * 1024)
+            snprintf(autoName, sizeof(autoName), "Buf_%uMB_%s_%s%s", (uint32_t)(info.size / (1024ull * 1024)),
+                VulkanUtil::MemoryUsageToTag(info.memoryUsage), VulkanUtil::ResourceTypeToTag(info.type).c_str(),
+                (info.creationFlag & BUFFER_CREATION_PERSISTENT_MAP) ? "_PM" : "");
+        else
+            snprintf(autoName, sizeof(autoName), "Buf_%uKB_%s_%s%s", (uint32_t)(info.size / 1024),
+                VulkanUtil::MemoryUsageToTag(info.memoryUsage), VulkanUtil::ResourceTypeToTag(info.type).c_str(),
+                (info.creationFlag & BUFFER_CREATION_PERSISTENT_MAP) ? "_PM" : "");
+        VulkanUtil::SetDebugObjectName(backend.GetLogicalDevice(), VK_OBJECT_TYPE_BUFFER, (uint64_t)(uintptr_t)handle, autoName);
+    }
+}
+
+uint64_t VulkanRHIBuffer::GetAddress() const
+{
+    return VulkanUtil::GetBufferDeviceAddress(handle, Backend()->GetLogicalDevice());
+}
+
+void VulkanRHIBuffer::SetDebugName(const std::string& name)
+{
+    VulkanUtil::SetDebugObjectName(Backend()->GetLogicalDevice(), VK_OBJECT_TYPE_BUFFER, (uint64_t)(uintptr_t)handle, name.c_str());
 }
 
 void* VulkanRHIBuffer::Map()
@@ -656,20 +678,19 @@ VulkanRHITexture::VulkanRHITexture(const RHITextureInfo& info, VulkanRHIBackend&
         LOG_FATAL("VMA failed to allocate image!");
     }
 
-    // 调试命名：尺寸_层数_mip_格式 编码进对象名；创建日志双保险
     {
-        char texName[96];
-        snprintf(texName, sizeof(texName), "Tex_%ux%ux%u_L%u_M%u_F%d",
+        char autoName[96];
+        snprintf(autoName, sizeof(autoName), "Tex_%ux%ux%u_L%u_M%u_F%d",
                     imageInfo.extent.width, imageInfo.extent.height, imageInfo.extent.depth,
                     imageInfo.arrayLayers, imageInfo.mipLevels, (int)info.format);
-        VkDebugUtilsObjectNameInfoEXT nameInfo = {};
-        nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
-        nameInfo.objectType = VK_OBJECT_TYPE_IMAGE;
-        nameInfo.objectHandle = (uint64_t)(uintptr_t)handle;
-        nameInfo.pObjectName = texName;
-        vkSetDebugUtilsObjectNameEXT(backend.GetLogicalDevice(), &nameInfo);
-        LOG_DEBUG("[TexDebug] handle=0x%llx %s", (unsigned long long)(uintptr_t)handle, texName);
+        VulkanUtil::SetDebugObjectName(backend.GetLogicalDevice(), VK_OBJECT_TYPE_IMAGE,
+            (uint64_t)(uintptr_t)handle, autoName);
     }
+}
+
+void VulkanRHITexture::SetDebugName(const std::string& name)
+{
+    VulkanUtil::SetDebugObjectName(Backend()->GetLogicalDevice(), VK_OBJECT_TYPE_IMAGE, (uint64_t)(uintptr_t)handle, name.c_str());
 }
 
 void VulkanRHITexture::Destroy()
@@ -996,7 +1017,7 @@ VulkanRHIShaderBindingTable::VulkanRHIShaderBindingTable(const RHIShaderBindingT
             hitStages.push_back(ResourceCast(shaders.intersectionShader)->GetShaderStageCreateInfo());
             groupInfo.closestHitStage = &hitStages.back();
         }
-        
+
         hitGroupInfos.push_back(groupInfo);
     }
     rayGenGroupSize = rayGenStages.size();
@@ -1043,9 +1064,9 @@ VulkanRHIShaderBindingTable::VulkanRHIShaderBindingTable(const RHIShaderBindingT
         shaderGroup.closestHitShader = stages.size();
         shaderGroup.anyHitShader = VK_SHADER_UNUSED_KHR;
         shaderGroup.intersectionShader = VK_SHADER_UNUSED_KHR;
-    
+
         stages.push_back(*group.closestHitStage);
-        
+
         if (group.anyHitStage)
         {
             shaderGroup.anyHitShader = stages.size();
@@ -1075,6 +1096,7 @@ VulkanRHITopLevelAccelerationStructure::VulkanRHITopLevelAccelerationStructure(c
         .memoryUsage = MEMORY_USAGE_CPU_TO_GPU,
         .type = RESOURCE_TYPE_RW_BUFFER | RESOURCE_TYPE_RAY_TRACING,
         .creationFlag = BUFFER_CREATION_PERSISTENT_MAP});
+    instanceBuffer->SetDebugName("TLAS_InstanceBuffer");   
 
     // 0. 数据结构（局部量：单函数构建后无跨阶段状态，不再作为成员保存）
     // 填充顶层加速结构使用的几何信息（只有一个），使用的图元是VK_GEOMETRY_TYPE_INSTANCES_KHR
@@ -1086,7 +1108,7 @@ VulkanRHITopLevelAccelerationStructure::VulkanRHITopLevelAccelerationStructure(c
     geometry.geometry.instances.arrayOfPointers = VK_FALSE;
     geometry.geometry.instances.data.deviceAddress = VulkanUtil::GetBufferDeviceAddress(ResourceCast(instanceBuffer)->GetHandle(), backend.GetLogicalDevice());
 
-    // 构建加速结构的信息（flags为UPDATE契约值，逐帧不可变）
+    // 构建加速结构的信息（flags创建期烧死）
     VkAccelerationStructureBuildGeometryInfoKHR buildGeometryInfo = {};
     buildGeometryInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
     buildGeometryInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;			// 顶层
@@ -1118,6 +1140,7 @@ VulkanRHITopLevelAccelerationStructure::VulkanRHITopLevelAccelerationStructure(c
             .memoryUsage = MEMORY_USAGE_GPU_ONLY,
             .type = RESOURCE_TYPE_RAY_TRACING,
             .creationFlag = 0});
+        accelerationStructureBuffer->SetDebugName("TLAS_Storage");   
 
         VkAccelerationStructureCreateInfoKHR createInfo{};
         createInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
@@ -1148,6 +1171,7 @@ VulkanRHITopLevelAccelerationStructure::VulkanRHITopLevelAccelerationStructure(c
             .memoryUsage = MEMORY_USAGE_CPU_TO_GPU,
             .type = RESOURCE_TYPE_RW_BUFFER,
             .creationFlag = BUFFER_CREATION_PERSISTENT_MAP | BUFFER_CREATION_FORCE_ALIGNMENT}); // scratch buffer有内存对齐的要求
+        scratchBuffer->SetDebugName("TLAS_Scratch");   
     }
 
     // 4. 空instance BUILD（inline原始录制，BLAS构造同构姿势）：占住"已构建"合法态，
@@ -1170,14 +1194,7 @@ VulkanRHITopLevelAccelerationStructure::VulkanRHITopLevelAccelerationStructure(c
             &buildGeometryInfo,
             &pBuildRange);     //在这个指令处真正完成构建
         immediateCommandContest->Flush();
-
-        hasContent = true;     // lastBuildCount = 0
     }
-}
-
-void VulkanRHITopLevelAccelerationStructure::SetPeer(RHITopLevelAccelerationStructureRef peerRef)
-{
-    peer = ResourceCast(peerRef).get();
 }
 
 void VulkanRHITopLevelAccelerationStructure::Destroy()
@@ -1193,32 +1210,14 @@ VulkanRHIBottomLevelAccelerationStructure::VulkanRHIBottomLevelAccelerationStruc
     vertexBufferDeviceAddress.deviceAddress = VulkanUtil::GetBufferDeviceAddress(ResourceCast(info.vertexBuffer)->GetHandle(), backend.GetLogicalDevice());
     indexBufferDeviceAddress.deviceAddress = VulkanUtil::GetBufferDeviceAddress(ResourceCast(info.indexBuffer)->GetHandle(), backend.GetLogicalDevice());
 
-    // 填充底层加速结构使用的几何信息，使用的图元是VK_GEOMETRY_TYPE_TRIANGLES_KHR
-    VkAccelerationStructureGeometryKHR accelerationStructureGeometry{};
-    accelerationStructureGeometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
-    accelerationStructureGeometry.flags = VulkanUtil::RHIGeometryFlagsToVk(info.geometryFlags);    // 默认OPAQUE
-    accelerationStructureGeometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-    accelerationStructureGeometry.geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
-
-    accelerationStructureGeometry.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-    accelerationStructureGeometry.geometry.triangles.vertexData = vertexBufferDeviceAddress;
-    accelerationStructureGeometry.geometry.triangles.maxVertex = info.vertexOffset / info.vertexStride + (info.vertexCount > 0 ? info.vertexCount - 1 : 0);   
-    accelerationStructureGeometry.geometry.triangles.vertexStride = info.vertexStride;
-
-    accelerationStructureGeometry.geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
-    accelerationStructureGeometry.geometry.triangles.indexData = indexBufferDeviceAddress;
-
-    //accelerationStructureGeometry.geometry.triangles.transformData.deviceAddress = 0;
-    //accelerationStructureGeometry.geometry.triangles.transformData.hostAddress = nullptr;
-    //accelerationStructureGeometry.geometry.triangles.transformData = transformBufferDeviceAddress;
-
-    //指定构建加速结构的范围（上面只给了起始地址，没给范围）
-    VkAccelerationStructureBuildRangeInfoKHR buildRange;
-    buildRange.primitiveCount = info.triangleNum;                      //图元数目（三角形数目）
-    buildRange.primitiveOffset = info.indexOffset;                     //index的起始偏移量
-    buildRange.firstVertex = info.vertexOffset / info.vertexStride;    //所有index将加上该值来索引vertex信息
-    buildRange.transformOffset = 0;
-
+    // 几何组装——逻辑在VulkanUtil::PushBlasTriangleGeometry
+    std::vector<VkAccelerationStructureGeometryKHR> geometries;
+    std::vector<VkAccelerationStructureBuildRangeInfoKHR> buildRanges;
+    std::vector<uint32_t> maxPrimitiveCounts;
+    if(info.geometrySlices.empty())
+        LOG_FATAL("BLAS with empty geometrySlices: section windows are the only geometry form (v2 knife1), zero-geometry AS build is illegal");
+    for(const auto& slice : info.geometrySlices)
+        VulkanUtil::PushBlasTriangleGeometry(geometries, buildRanges, maxPrimitiveCounts, info, vertexBufferDeviceAddress, indexBufferDeviceAddress, slice.triangleNum, slice.indexOffset);
 
     // 0. 数据结构
     // 构建加速结构的信息
@@ -1227,8 +1226,8 @@ VulkanRHIBottomLevelAccelerationStructure::VulkanRHIBottomLevelAccelerationStruc
     buildGeometryInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
     buildGeometryInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
     buildGeometryInfo.flags = VulkanUtil::RHIBuildFlagsToVk(info.buildFlags);
-    buildGeometryInfo.geometryCount = 1;
-    buildGeometryInfo.pGeometries = &accelerationStructureGeometry;
+    buildGeometryInfo.geometryCount = (uint32_t)geometries.size();
+    buildGeometryInfo.pGeometries = geometries.data();
 
 
     // 1. 获取需要分配的buffer的尺寸信息
@@ -1238,7 +1237,7 @@ VulkanRHIBottomLevelAccelerationStructure::VulkanRHIBottomLevelAccelerationStruc
         backend.GetLogicalDevice(),
         VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
         &buildGeometryInfo,
-        &buildRange.primitiveCount,
+        maxPrimitiveCounts.data(),
         &buildSize);
 
 
@@ -1282,14 +1281,14 @@ VulkanRHIBottomLevelAccelerationStructure::VulkanRHIBottomLevelAccelerationStruc
     buildGeometryInfo.srcAccelerationStructure = VK_NULL_HANDLE;
     buildGeometryInfo.dstAccelerationStructure = handle;
     buildGeometryInfo.scratchData.deviceAddress = VulkanUtil::GetBufferDeviceAddress(ResourceCast(scratchBuffer)->GetHandle(), backend.GetLogicalDevice());
-    const VkAccelerationStructureBuildRangeInfoKHR* pBuildRange = &buildRange;
+    const VkAccelerationStructureBuildRangeInfoKHR* pBuildRanges = buildRanges.data();
 
-    auto immediateCommandContest = backend.GetImmediateCommandContest();    // 暂时这样写吧，不应该把加速结构的构建函数暴露出去？
+    auto immediateCommandContest = backend.GetImmediateCommandContest();    
     vkCmdBuildAccelerationStructuresKHR(
         immediateCommandContest->GetHandle(),
         1,
         &buildGeometryInfo,
-        &pBuildRange);     //在这个指令处真正完成构建 
+        &pBuildRanges);     //在这个指令处真正完成构建
     immediateCommandContest->Flush();
 
 
@@ -1299,6 +1298,218 @@ VulkanRHIBottomLevelAccelerationStructure::VulkanRHIBottomLevelAccelerationStruc
 void VulkanRHIBottomLevelAccelerationStructure::Destroy()
 {
     vkDestroyAccelerationStructureKHR(Backend()->GetLogicalDevice(), handle, nullptr);
+}
+
+// clasp
+VulkanRHIClusterAccelerationStructurePool::VulkanRHIClusterAccelerationStructurePool(const RHIClusterAccelerationStructureInfoNV& info, VulkanRHIBackend& backend)
+    : RHIClusterAccelerationStructurePool(info)
+{
+    const std::vector<RHIClusterBuildDescNV>& descs = info.descs;
+    const uint32_t count = (uint32_t)descs.size();
+    if(count == 0) LOG_FATAL("[CLAS] clasp build with zero clusters (caller should guard empty descs)!");
+    // 扩展/入口支持检查——探测处（CreatePhysicalDevice）已当场FATAL
+    // 直接失败，无fallback形态），到达此处=支持恒成立
+
+    VkDevice logicalDevice = backend.GetLogicalDevice();
+    const VkPhysicalDeviceClusterAccelerationStructurePropertiesNV& props = backend.GetClusterAccelerationStructureProperties();
+
+    uint32_t maxTri = 0, maxVert = 0, maxGeomIdx = 0;
+    uint64_t totalTri = 0, totalVert = 0;
+    for(const auto& d : descs)
+    {
+        maxTri = d.triangleCount > maxTri ? d.triangleCount : maxTri;
+        maxVert = d.vertexCount > maxVert ? d.vertexCount : maxVert;
+        maxGeomIdx = d.geometryIndexBase > maxGeomIdx ? d.geometryIndexBase : maxGeomIdx;
+        totalTri += d.triangleCount;
+        totalVert += d.vertexCount;
+    }
+
+    // 超限=FATAL清晰报错——无fallback裁定，宁死不哑
+    if(maxTri > props.maxTrianglesPerCluster || maxVert > props.maxVerticesPerCluster)
+        LOG_FATAL("[CLAS] cluster shape exceeds device limits: maxTri %u (device %u), maxVert %u (device %u)",
+            maxTri, props.maxTrianglesPerCluster, maxVert, props.maxVerticesPerCluster);
+    // geometryIndex上限=设备属性maxClusterGeometryIndex
+    if(maxGeomIdx > 0 && maxGeomIdx >= props.maxClusterGeometryIndex)
+        LOG_FATAL("[CLAS] geometryIndexBase %u exceeds device maxClusterGeometryIndex %u",
+            maxGeomIdx, props.maxClusterGeometryIndex);
+
+    // opInput：批量约束（上限从实际簇形状取——尺寸查询按此保守化）
+    VkClusterAccelerationStructureTriangleClusterInputNV triInput = {};
+    triInput.sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_TRIANGLE_CLUSTER_INPUT_NV;
+    triInput.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;                 // 页位置段f32×3直引
+    triInput.maxGeometryIndexValue = maxGeomIdx > 1 ? maxGeomIdx : 1;   // UE填1（生产行为不变）；A′探针喂异值时放宽到实际max
+    triInput.maxClusterUniqueGeometryCount = 1;
+    triInput.maxClusterTriangleCount = maxTri;
+    triInput.maxClusterVertexCount = maxVert;
+    triInput.maxTotalTriangleCount = (uint32_t)totalTri;
+    triInput.maxTotalVertexCount = (uint32_t)totalVert;
+    triInput.minPositionTruncateBitCount = 0;                           // 不量化（页f32全精度）
+
+    // 1. 尺寸双查询
+    VkAccelerationStructureBuildSizesInfoKHR sizeOne = {}, sizeBatch = {};
+    sizeOne.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+    sizeBatch.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+    {
+        VkClusterAccelerationStructureInputInfoNV inputOne = VulkanUtil::MakeClusterTriangleClusterInputInfo(triInput, 1);
+        vkGetClusterAccelerationStructureBuildSizesNV(logicalDevice, &inputOne, &sizeOne);
+        VkClusterAccelerationStructureInputInfoNV inputBatch = VulkanUtil::MakeClusterTriangleClusterInputInfo(triInput, count);
+        vkGetClusterAccelerationStructureBuildSizesNV(logicalDevice, &inputBatch, &sizeBatch);
+    }
+
+    const uint32_t align = props.clusterByteAlignment ? props.clusterByteAlignment : 256;
+    const uint64_t stride = (sizeOne.accelerationStructureSize + align - 1) / align * align;
+    const uint64_t poolBytes = stride * count;
+
+    std::cout << "[CLAS] " << count << " clusters: per-AS worst " << sizeOne.accelerationStructureSize
+              << "B, stride " << stride << "B (align " << align << "), pool " << (poolBytes / 1024) << "KB"
+              << " | scratch " << sizeBatch.buildScratchSize << "B (batch-scaled: linear in count, ~136B/cluster)" << std::endl;
+
+    // 2. 目的地池
+    poolBuffer = backend.CreateBuffer({
+        .size = poolBytes,
+        .memoryUsage = MEMORY_USAGE_GPU_ONLY,
+        .type = RESOURCE_TYPE_RAY_TRACING,
+        .creationFlag = BUFFER_CREATION_FORCE_ALIGNMENT});
+    poolBuffer->SetDebugName("CLASPool_" + std::to_string(poolBytes / 1024) + "KB");   // 刀E：命名后置API
+    const uint64_t poolAddress = VulkanUtil::GetBufferDeviceAddress(ResourceCast(poolBuffer)->GetHandle(), logicalDevice);
+
+    // 3. dstAddresses/dstSizes/srcInfos 三件GPU侧数组（CPU_TO_GPU持久映射；EXPLICIT=驱动从这读目的地址）。
+    //    dstAddressesArray要ACCELERATION_STRUCTURE_STORAGE、
+    //    srcInfosArray要BUILD_INPUT_READ_ONLY——RESOURCE_TYPE_RAY_TRACING一枚携三件（SBT+两AS位，VulkanUtil:501）
+    RHIBufferRef dstAddrBuffer = backend.CreateBuffer({
+        .size = (uint64_t)count * 8,
+        .memoryUsage = MEMORY_USAGE_CPU_TO_GPU,
+        .type = RESOURCE_TYPE_RW_BUFFER | RESOURCE_TYPE_RAY_TRACING,
+        .creationFlag = BUFFER_CREATION_PERSISTENT_MAP});
+    RHIBufferRef dstSizeBuffer = backend.CreateBuffer({
+        .size = (uint64_t)count * 4,
+        .memoryUsage = MEMORY_USAGE_CPU_TO_GPU,
+        .type = RESOURCE_TYPE_RW_BUFFER | RESOURCE_TYPE_RAY_TRACING,
+        .creationFlag = BUFFER_CREATION_PERSISTENT_MAP});
+    RHIBufferRef srcInfoBuffer = backend.CreateBuffer({
+        .size = (uint64_t)count * sizeof(VkClusterAccelerationStructureBuildTriangleClusterInfoNV),
+        .memoryUsage = MEMORY_USAGE_CPU_TO_GPU,
+        .type = RESOURCE_TYPE_RW_BUFFER | RESOURCE_TYPE_RAY_TRACING,
+        .creationFlag = BUFFER_CREATION_PERSISTENT_MAP});
+
+    const uint64_t sourceAddress = VulkanUtil::GetBufferDeviceAddress(ResourceCast(info.vertexSourceBuffer)->GetHandle(), logicalDevice);
+    const uint64_t indexSourceAddress = VulkanUtil::GetBufferDeviceAddress(ResourceCast(info.indexSourceBuffer)->GetHandle(), logicalDevice);
+
+    // geometryIndexAndFlagsBuffer——UE每三角喂（SegmentIndex stride4，NaniteClusterRayTracing.usf:556
+    //   的NULL分支if(false)从未走过），驱动NULL路径疑似缺测试→喂全零packed值（geometryIndex=0/flags=0；射线侧
+    //   gl_RayFlagsOpaqueEXT已保不透明语义）。stride=4
+    geometryFlagsBuffer = backend.CreateBuffer({
+        .size = totalTri ? totalTri * 4 : 4,
+        .memoryUsage = MEMORY_USAGE_CPU_TO_GPU,
+        .type = RESOURCE_TYPE_RW_BUFFER | RESOURCE_TYPE_RAY_TRACING,
+        .creationFlag = BUFFER_CREATION_PERSISTENT_MAP});
+    geometryFlagsBuffer->SetDebugName("CLASGeomFlags");
+    // per-triangle packed={geometryIndex:24, reserved:5, flags:3}恒全零（geometryIndex=0/无flags——UE对照案2喂法）
+    memset(geometryFlagsBuffer->Map(), 0, totalTri ? (size_t)(totalTri * 4) : 4);
+    const uint64_t geometryFlagsAddress = VulkanUtil::GetBufferDeviceAddress(ResourceCast(geometryFlagsBuffer)->GetHandle(), logicalDevice);
+
+    std::vector<VkClusterAccelerationStructureBuildTriangleClusterInfoNV> infos(count);
+    uint64_t geometryFlagsCursor = 0;
+    for(uint32_t i = 0; i < count; i++)
+    {
+        const RHIClusterBuildDescNV& d = descs[i];
+        VkClusterAccelerationStructureBuildTriangleClusterInfoNV& infoNV = infos[i];
+        infoNV.clusterID = d.clusterID;                                   // 命中侧原样返回{page:16,clusterInPage:16}
+        infoNV.clusterFlags = 0;
+        infoNV.triangleCount = d.triangleCount;
+        infoNV.vertexCount = d.vertexCount;
+        infoNV.positionTruncateBitCount = d.positionTruncateBitCount;   // desc驱动（默认0=生产行为不变）
+        infoNV.indexType = VK_CLUSTER_ACCELERATION_STRUCTURE_INDEX_FORMAT_32BIT_NV;   // UE只走32bit路径=StreamOut物化；16bit路径疑似缺测试）
+        infoNV.opacityMicromapIndexType = 0;
+        infoNV.baseGeometryIndexAndGeometryFlags.geometryIndex = 0;
+        infoNV.baseGeometryIndexAndGeometryFlags.geometryFlags = VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV;
+        infoNV.indexBufferStride = 4;                     // UE只走32bit+stride4）
+        infoNV.vertexBufferStride = 12;
+        infoNV.geometryIndexAndFlagsBufferStride = 4;                     // 每三角packed值
+        infoNV.opacityMicromapIndexBufferStride = 0;
+        infoNV.indexBuffer = indexSourceAddress + d.indexByteOffset;
+        infoNV.vertexBuffer = sourceAddress + d.vertexByteOffset;
+        infoNV.geometryIndexAndFlagsBuffer = geometryFlagsAddress + geometryFlagsCursor;    // 逐三角
+        infoNV.opacityMicromapArray = 0;
+        infoNV.opacityMicromapIndexBuffer = 0;
+        geometryFlagsCursor += (uint64_t)d.triangleCount * 4;
+
+        ((uint64_t*)dstAddrBuffer->Map())[i] = poolAddress + stride * i;    // EXPLICIT：逐簇目的地址（stride对齐）
+        ((uint32_t*)dstSizeBuffer->Map())[i] = (uint32_t)sizeOne.accelerationStructureSize;
+    }
+    memcpy(srcInfoBuffer->Map(), infos.data(), infos.size() * sizeof(infos[0]));
+
+    // 4. scratch（对齐要求，同KHR scratch惯例）
+    RHIBufferRef scratchBuffer = backend.CreateBuffer({
+        .size = sizeBatch.buildScratchSize ? sizeBatch.buildScratchSize : 1,
+        .memoryUsage = MEMORY_USAGE_CPU_TO_GPU,
+        .type = RESOURCE_TYPE_RW_BUFFER,
+        .creationFlag = BUFFER_CREATION_PERSISTENT_MAP | BUFFER_CREATION_FORCE_ALIGNMENT});
+
+    // 5. 构建命令（唯一入口vkCmdBuildClusterAccelerationStructureIndirectNV；host侧count=count）
+    VkClusterAccelerationStructureCommandsInfoNV commands = {};
+    commands.sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_COMMANDS_INFO_NV;
+    commands.input = VulkanUtil::MakeClusterTriangleClusterInputInfo(triInput, count);
+    commands.dstImplicitData = 0;                                       
+    commands.scratchData = VulkanUtil::GetBufferDeviceAddress(ResourceCast(scratchBuffer)->GetHandle(), logicalDevice);
+    commands.dstAddressesArray = { VulkanUtil::GetBufferDeviceAddress(ResourceCast(dstAddrBuffer)->GetHandle(), logicalDevice), 8, (uint64_t)count * 8 };
+    commands.dstSizesArray = { VulkanUtil::GetBufferDeviceAddress(ResourceCast(dstSizeBuffer)->GetHandle(), logicalDevice), 4, (uint64_t)count * 4 };
+    commands.srcInfosArray = { VulkanUtil::GetBufferDeviceAddress(ResourceCast(srcInfoBuffer)->GetHandle(), logicalDevice),
+        sizeof(VkClusterAccelerationStructureBuildTriangleClusterInfoNV),
+        (uint64_t)count * sizeof(VkClusterAccelerationStructureBuildTriangleClusterInfoNV) };
+    commands.srcInfosCount = 0;                                         // 0=count走host侧maxAccelerationStructureCount
+    commands.addressResolutionFlags = 0;                                // 全host已知，无indirect
+
+    auto immediateCommandContest = backend.GetImmediateCommandContest();
+    vkCmdBuildClusterAccelerationStructureIndirectNV(immediateCommandContest->GetHandle(), &commands);
+    immediateCommandContest->Flush();
+
+    // 6. 逐簇地址（pool基址+固定stride——薄顶盖引用/命中解页的稳定钥匙）。
+    //    池宿主/索引暂存/geometryFlags保活=资源成员（原"调用方保活"纪律随资源化收编）
+    indexSourceBuffer = info.indexSourceBuffer;
+    clusterAddresses.resize(count);
+    for(uint32_t i = 0; i < count; i++)
+        clusterAddresses[i] = poolAddress + stride * i;
+}
+
+// cblas
+VulkanRHIClusterBottomLevelStructure::VulkanRHIClusterBottomLevelStructure(const RHIClusterBottomLevelStructureInfo& info, VulkanRHIBackend& backend)
+    : RHIClusterBottomLevelStructure(info)
+{
+    arenaBuffer = info.arenaBuffer;   // 保活（对象生存期绑定池buffer）
+
+    VkAccelerationStructureCreateInfoKHR createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+    createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    createInfo.size = info.size;
+    createInfo.buffer = ResourceCast(info.arenaBuffer)->GetHandle();
+    createInfo.offset = info.offset;
+
+    VkDevice logicalDevice = backend.GetLogicalDevice();
+    if (vkCreateAccelerationStructureKHR(logicalDevice, &createInfo, nullptr, &handle) != VK_SUCCESS)
+    {
+        LOG_FATAL("Failed to create Cluster BottomLevel Structure object (VUID-12281 registration)!");
+    }
+
+    VkAccelerationStructureDeviceAddressInfoKHR addressInfo{};
+    addressInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+    addressInfo.accelerationStructure = handle;
+    address = vkGetAccelerationStructureDeviceAddressKHR(logicalDevice, &addressInfo);
+
+    // official==raw校验（数值地址=buffer设备地址+offset与裸地址一致——不一致=槽基偏移算错类错误，当场爆）
+    const uint64_t raw = VulkanUtil::GetBufferDeviceAddress(ResourceCast(info.arenaBuffer)->GetHandle(), logicalDevice) + info.offset;
+    if ((uint64_t)address != raw)
+    {
+        LOG_FATAL("[CLAS] cblas official address mismatch: official %llu != raw %llu (carve offset arithmetic broken)",
+            (unsigned long long)address, (unsigned long long)raw);
+    }
+}
+
+void VulkanRHIClusterBottomLevelStructure::Destroy()
+{
+    if(handle != VK_NULL_HANDLE)
+        vkDestroyAccelerationStructureKHR(Backend()->GetLogicalDevice(), handle, nullptr);
+    handle = VK_NULL_HANDLE;
 }
 
 //根签名，描述符 ////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1534,6 +1745,12 @@ VulkanRHIGraphicsPipeline::VulkanRHIGraphicsPipeline(const RHIGraphicsPipelineIn
 	std::vector<VkFormat> colorAttachmentFormats;
     VkPipelineRenderingCreateInfo attachmentInfo = GetPipelineAttachmentsCreateInfo(colorAttachmentFormats, info.colorAttachmentFormats, info.depthStencilAttachmentFormat);
 
+    // ★12-15 VUID刀：DGC执行集/initialPipeline要求管线携带INDIRECT_BINDABLE（VUID 11089/11059/11027族）——
+    // 旗标经maintenance5的flags2 pNext载体挂全图形管线（授权性旗标=非DGC管线无害）；flags2在链上时
+    // createInfo.flags字段须为0（本创建恒{}）。宿主门=maintenance5Enabled（随DGC扩展同入，设备创建侧）
+    VkPipelineCreateFlags2CreateInfo flags2Info = {};
+    flags2Info.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO;
+
     VkGraphicsPipelineCreateInfo pipelineInfo = {};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     pipelineInfo.pVertexInputState = &vertexInputInfo;
@@ -1549,7 +1766,16 @@ VulkanRHIGraphicsPipeline::VulkanRHIGraphicsPipeline(const RHIGraphicsPipelineIn
     pipelineInfo.stageCount = (uint32_t)shaderStages.size();
     pipelineInfo.pStages = shaderStages.data();
     pipelineInfo.layout = pipelineLayout;
-    pipelineInfo.pNext = &attachmentInfo;
+    if (backend.GetMaintenance5Enabled())
+    {
+        flags2Info.flags = VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT;
+        flags2Info.pNext = &attachmentInfo;
+        pipelineInfo.pNext = &flags2Info;
+    }
+    else
+    {
+        pipelineInfo.pNext = &attachmentInfo;
+    }
     pipelineInfo.renderPass = nullptr;
     pipelineInfo.subpass = 0;
 
@@ -1570,7 +1796,81 @@ VulkanRHIGraphicsPipeline::VulkanRHIGraphicsPipeline(const RHIGraphicsPipelineIn
 void VulkanRHIGraphicsPipeline::Destroy()
 {
     vkDestroyPipelineLayout(Backend()->GetLogicalDevice(), pipelineLayout, nullptr);
-    vkDestroyPipeline(Backend()->GetLogicalDevice(), handle, nullptr); 
+    vkDestroyPipeline(Backend()->GetLogicalDevice(), handle, nullptr);
+}
+
+// DGC
+VulkanRHIDgcExecution::VulkanRHIDgcExecution(const RHIDgcExecutionInfo& info, VulkanRHIBackend& backend)
+    : RHIDgcExecution(info)
+{
+    VkDevice device = backend.GetLogicalDevice();
+
+    // ————— 文法：RHI token表直译Vk（VulkanUtil::DgcTokensToVk）—————
+    // 12-06规范核实：栈临时合法——host-synchronization默认契约=输入参数只在调用期间被访问，
+    // pTokens及data子指针的VUID只要求"调用期间valid"，DGC规范全文无任何保留注记。
+    // 栈局部=每构造独立副本，顺带消灭原共享static的并发懒建互踩窗口。
+    VkIndirectCommandsExecutionSetTokenEXT execToken = {};
+    VkIndirectCommandsPushConstantTokenEXT pushToken = {};
+    VkIndirectCommandsIndexBufferTokenEXT ibToken = {};
+    VkIndirectCommandsLayoutTokenEXT vkTokens[RHI_DGC_MAX_TOKEN_COUNT] = {};
+    VulkanUtil::DgcTokensToVk(info, vkTokens, execToken, pushToken, ibToken);
+
+    VkIndirectCommandsLayoutCreateInfoEXT layoutInfo = {VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT};
+    layoutInfo.flags           = VK_INDIRECT_COMMANDS_LAYOUT_USAGE_UNORDERED_SEQUENCES_BIT_EXT;
+    layoutInfo.shaderStages    = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    layoutInfo.indirectStride  = info.streamStride;
+    layoutInfo.pipelineLayout  = ResourceCast(info.initialPipeline)->GetPipelineLayout();
+    layoutInfo.tokenCount      = info.tokenCount;
+    layoutInfo.pTokens         = vkTokens;
+    if(vkCreateIndirectCommandsLayoutEXT(device, &layoutInfo, nullptr, &commandsLayout) != VK_SUCCESS)
+        LOG_FATAL("Failed to create IndirectCommandsLayout (DGC grammar)!");
+
+    // ————— 执行集（PIPELINES型；initial=创建当事人；容量=capacity）—————
+    VkIndirectExecutionSetPipelineInfoEXT pipeInfo = {VK_STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_PIPELINE_INFO_EXT};
+    pipeInfo.initialPipeline  = ResourceCast(info.initialPipeline)->GetHandle();
+    pipeInfo.maxPipelineCount = info.capacity;
+    VkIndirectExecutionSetCreateInfoEXT execInfo = {VK_STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_CREATE_INFO_EXT};
+    execInfo.type               = VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT;
+    execInfo.info.pPipelineInfo = &pipeInfo;
+    if(vkCreateIndirectExecutionSetEXT(device, &execInfo, nullptr, &executionSet) != VK_SUCCESS)
+        LOG_FATAL("Failed to create IndirectExecutionSet (DGC)!");
+
+    // ————— preprocess（本实例恰一块；尺寸=文法+执行集+上限口径查询——三者同源锚）—————
+    VkGeneratedCommandsMemoryRequirementsInfoEXT reqInfo = {VK_STRUCTURE_TYPE_GENERATED_COMMANDS_MEMORY_REQUIREMENTS_INFO_EXT};
+    reqInfo.indirectCommandsLayout = commandsLayout;
+    reqInfo.indirectExecutionSet   = executionSet;
+    reqInfo.maxSequenceCount       = info.maxSequenceCount;
+    reqInfo.maxDrawCount           = info.maxDrawCount;
+    VkMemoryRequirements2 memReq = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+    vkGetGeneratedCommandsMemoryRequirementsEXT(device, &reqInfo, &memReq);
+    preprocessSize   = (uint32_t)memReq.memoryRequirements.size;
+    preprocessBuffer = backend.CreateBuffer({.size = memReq.memoryRequirements.size, .type = RESOURCE_TYPE_RW_BUFFER});
+
+    printf("[DGC] execution ready: stride=%u tokens=%u cap=%u maxDraw=%u preprocessSize=%.2fMB\n",
+        info.streamStride, info.tokenCount, info.maxSequenceCount, info.maxDrawCount, preprocessSize / 1048576.0);
+}
+
+// 注册管线（重注册静默跳过——在飞帧读旧下标安全；槽位号=持有者合并账本编址）
+void VulkanRHIDgcExecution::UpdatePipeline(uint32_t pipelineIndex, RHIGraphicsPipelineRef pipeline)
+{
+    const uint64_t bit = 1ull << pipelineIndex;
+    if (slotMask & bit) return;
+    assert(pipelineIndex < info.capacity);      // ≤执行集容量=位图位宽
+    VkWriteIndirectExecutionSetPipelineEXT write = {VK_STRUCTURE_TYPE_WRITE_INDIRECT_EXECUTION_SET_PIPELINE_EXT};
+    write.index    = pipelineIndex;
+    write.pipeline = ResourceCast(pipeline)->GetHandle();
+    vkUpdateIndirectExecutionSetPipelineEXT(Backend()->GetLogicalDevice(), executionSet, 1, &write);
+    slotMask |= bit;
+}
+
+void VulkanRHIDgcExecution::Destroy()
+{
+    VkDevice device = Backend()->GetLogicalDevice();
+    if (commandsLayout != VK_NULL_HANDLE) vkDestroyIndirectCommandsLayoutEXT(device, commandsLayout, nullptr);
+    if (executionSet != VK_NULL_HANDLE)   vkDestroyIndirectExecutionSetEXT(device, executionSet, nullptr);
+    commandsLayout = VK_NULL_HANDLE;
+    executionSet = VK_NULL_HANDLE;
+    preprocessBuffer = nullptr;
 }
 
 void VulkanRHIGraphicsPipeline::Bind(VkCommandBuffer commandBuffer)
@@ -1931,15 +2231,31 @@ void VulkanRHIRayTracingPipeline::BuildShaderGroupHandle()
 {
     uint32_t rayGenGroupSize    = ResourceCast(info.shaderBindingTable)->GetRayGenGroupSize();
     uint32_t hitGroupSize       = ResourceCast(info.shaderBindingTable)->GetHitGroupSize();
-    uint32_t rayMissGroupSize   = ResourceCast(info.shaderBindingTable)->GetRayMissGroupSize(); 
+    uint32_t rayMissGroupSize   = ResourceCast(info.shaderBindingTable)->GetRayMissGroupSize();
     uint32_t groupSize          = ResourceCast(info.shaderBindingTable)->GetGroups().size();
 
+    // v2SBT record扩张——record=句柄+payload两段；铺的是buffer记录，pipeline组数不变
+    //（4096个pipeline组实跑驱动挂死教训：句柄复制/memset都在buffer层完成）
+    const RHIShaderBindingTableInfo& sbtInfo = ResourceCast(info.shaderBindingTable)->GetInfo();
+    hitRecordCount        = std::max(hitGroupSize, sbtInfo.hitRecordCount);
+    hitRecordPayloadSize  = sbtInfo.hitRecordPayloadSize;
 
     // 0. 初始化有关内存偏移和对齐的信息
     VkPhysicalDeviceRayTracingPipelinePropertiesKHR rayTracingPipelineProperties = Backend()->GetRayTracingPipelineProperties();
     uint32_t handleSize = rayTracingPipelineProperties.shaderGroupHandleSize;
     uint32_t handleSizeAligned = Align(rayTracingPipelineProperties.shaderGroupHandleSize, rayTracingPipelineProperties.shaderGroupHandleAlignment);
     {
+        // record步长：payload>0时=句柄+payload上取整到handleSize倍数（VU：hit区stride须为shaderGroupHandleSize倍数），
+        // 再兜底对齐shaderGroupHandleAlignment；payload紧跟句柄之后
+        hitRecordStride       = handleSizeAligned;
+        hitRecordHandleOffset = handleSizeAligned;
+        if(hitRecordPayloadSize > 0)
+        {
+            uint32_t raw = handleSizeAligned + hitRecordPayloadSize;
+            hitRecordStride = ((raw + handleSize - 1) / handleSize) * handleSize;
+            hitRecordStride = Align(hitRecordStride, rayTracingPipelineProperties.shaderGroupHandleAlignment);
+        }
+
         // 每个handle按照shaderGroupHandleSize对齐；
         // 每个table按照shaderGroupBaseAlignment对齐
         raygenRegion.deviceAddress = 0;
@@ -1951,8 +2267,8 @@ void VulkanRHIRayTracingPipeline::BuildShaderGroupHandle()
         missRegion.size = Align(rayMissGroupSize * handleSizeAligned, rayTracingPipelineProperties.shaderGroupBaseAlignment);;
 
         hitRegion.deviceAddress = raygenRegion.size + missRegion.size;
-        hitRegion.stride = handleSizeAligned;
-        hitRegion.size = Align(hitGroupSize * handleSizeAligned, rayTracingPipelineProperties.shaderGroupBaseAlignment);;
+        hitRegion.stride = hitRecordStride;
+        hitRegion.size = Align(hitRecordCount * hitRecordStride, rayTracingPipelineProperties.shaderGroupBaseAlignment);;
     }
 
 
@@ -1974,36 +2290,55 @@ void VulkanRHIRayTracingPipeline::BuildShaderGroupHandle()
             .size = totalSize,
             .memoryUsage = MEMORY_USAGE_CPU_TO_GPU,
             .type = RESOURCE_TYPE_RAY_TRACING,
-            .creationFlag = BUFFER_CREATION_NONE});
+            .creationFlag = BUFFER_CREATION_PERSISTENT_MAP});      // v2payload区需每帧写入（manager收集后喂数）
         uint64_t address = VulkanUtil::GetBufferDeviceAddress(ResourceCast(shaderGroupHandleBuffer)->GetHandle(), Backend()->GetLogicalDevice());
         raygenRegion.deviceAddress	+= address;
         missRegion.deviceAddress	+= address;
         hitRegion.deviceAddress		+= address;
+
+        // v2全buffer先0xFF填充——payload区0xFFFFFFFF=哨兵语义（未被manager喂数的record
+        // 一律按哨兵处理=legacy分流，首帧收集前的空窗期RT命中也不至于读野数据）
+        memset(shaderGroupHandleBuffer->Map(), 0xFF, totalSize);
 
         uint32_t handleIndex = 0;
 
         // 把获取到的句柄信息按内存对齐拷贝到buffer内
         for (int i = 0; i < rayGenGroupSize; i++)
         {
-            memcpy((uint8_t*)shaderGroupHandleBuffer->Map() + (0 + (i * raygenRegion.stride)), 
-                shaderHandleStorage.data() + (handleIndex++ * handleSize), 
+            memcpy((uint8_t*)shaderGroupHandleBuffer->Map() + (0 + (i * raygenRegion.stride)),
+                shaderHandleStorage.data() + (handleIndex++ * handleSize),
                 handleSize);
         }
 
         for (int i = 0; i < rayMissGroupSize; i++)
         {
-            memcpy((uint8_t*)shaderGroupHandleBuffer->Map() + (raygenRegion.size + (i * missRegion.stride)), 
-                shaderHandleStorage.data() + (handleIndex++ * handleSize), 
+            memcpy((uint8_t*)shaderGroupHandleBuffer->Map() + (raygenRegion.size + (i * missRegion.stride)),
+                shaderHandleStorage.data() + (handleIndex++ * handleSize),
                 handleSize);
         }
 
-        for (int i = 0; i < hitGroupSize; i++)
+        // v2hit区按record数铺——record i装第(i % hitGroupSize)组的句柄（同柄铺满，
+        // 命中索引=基行+geometryIndex任意组合都落在本区内且执行同一hit shader）
+        for (uint32_t i = 0; i < hitRecordCount; i++)
         {
-            memcpy((uint8_t*)shaderGroupHandleBuffer->Map() + (raygenRegion.size + missRegion.size + (i * hitRegion.stride)), 
-                shaderHandleStorage.data() + (handleIndex++ * handleSize), 
+            memcpy((uint8_t*)shaderGroupHandleBuffer->Map() + (raygenRegion.size + missRegion.size + (i * hitRegion.stride)),
+                shaderHandleStorage.data() + ((handleIndex + (i % hitGroupSize)) * handleSize),
                 handleSize);
         }
-    }	
+    }
+}
+
+void VulkanRHIRayTracingPipeline::UpdateHitRecordPayload(const void* data, uint32_t recordCount)
+{
+    // v2record payload写入——data=recordCount条payloadSize紧密排布的行数据，
+    // 逐record散射到hit区每条record的句柄之后（payloadSize=0的纯句柄管线为no-op）
+    if(hitRecordPayloadSize == 0 || recordCount == 0) return;
+    recordCount = std::min(recordCount, hitRecordCount);
+
+    uint8_t* hitBase = (uint8_t*)shaderGroupHandleBuffer->Map() + raygenRegion.size + missRegion.size;
+    const uint8_t* src = (const uint8_t*)data;
+    for(uint32_t i = 0; i < recordCount; i++)
+        memcpy(hitBase + i * hitRecordStride + hitRecordHandleOffset, src + i * hitRecordPayloadSize, hitRecordPayloadSize);
 }
 
 void VulkanRHIRayTracingPipeline::Bind(VkCommandBuffer commandBuffer)

@@ -2,192 +2,220 @@
 #include "Core/Log/Log.h"
 #include "Function/Global/EngineContext.h"
 #include "Function/Render/RHI/RHIStructs.h"
+#include "Function/Render/RHI/VulkanRHI/VulkanUtil.h"    // Backend宏（OnCreatePipeline侧资源转换用）
+#include "Function/Render/RHI/VulkanRHI/VulkanRHI.h"
 #include "Function/Render/RenderResource/PipelineCache.h"
 #include "Function/Render/RenderResource/RenderStructs.h"
-#include <algorithm>
+#include "Function/Render/RenderSystem/RenderMeshManager.h"   // 表2填表段：verdict记录/两表Map（12-13对账刀填写权归pass）
 #include <cassert>
 #include <cstdint>
-#include <functional>
-#include <set>
-#include <unordered_map>
+#include <map>
+#include <unordered_set>
 #include <vector>
+#include <algorithm>    // std::find（合并账本去重编址）
 
-const std::vector<std::shared_ptr<MeshPassIndirectBuffers>>& MeshPassProcessor::GetIndirectBuffers()
+// ————— DGC段文法布局=数据—————
+// mesh段：64B行=[EXECUTION_SET@0][PUSH_CONSTANT@4(16B钥匙)][INDEX_BUFFER@24
+// （官方VkBindIndexBufferIndirectCommandEXT=addr8+size u32+indexType u32）][DRAW_INDEXED@40]
+static const RHIDgcToken MESH_DGC_TOKENS[] = {
+    {RHI_DGC_TOKEN_EXECUTION_SET,   0, 0,  0, SHADER_FREQUENCY_VERTEX | SHADER_FREQUENCY_FRAGMENT},
+    {RHI_DGC_TOKEN_PUSH_CONSTANT,   4, 0, 16, SHADER_FREQUENCY_VERTEX},
+    {RHI_DGC_TOKEN_INDEX_BUFFER,   24, 0,  0, 0},
+    {RHI_DGC_TOKEN_DRAW_INDEXED,   40, 0,  0, 0},
+};
+// 簇段：32B行=[EXECUTION_SET@0][DRAW@8]
+static const RHIDgcToken CLUSTER_DGC_TOKENS[] = {
+    {RHI_DGC_TOKEN_EXECUTION_SET,   0, 0,  0, SHADER_FREQUENCY_VERTEX | SHADER_FREQUENCY_FRAGMENT},
+    {RHI_DGC_TOKEN_DRAW,            8, 0,  0, 0},
+};
+
+const std::shared_ptr<MeshPassDgcBuffers>& MeshPassProcessor::GetDgcBuffers()
 {
-    return indirectBuffers[EngineContext::ThreadPool()->ThreadFrameIndex()];
+    return dgcBuffers[EngineContext::ThreadPool()->ThreadFrameIndex()];
 }
 
-void MeshPassProcessor::AddDrawCommand(const DrawCommand& drawCommand, uint32_t passIndex)                         
-{ 
-    drawCommands[EngineContext::ThreadPool()->ThreadFrameIndex()][passIndex].emplace_back(drawCommand); 
+RHIDgcExecutionRef MeshPassProcessor::GetClusterDgcExecution()
+{
+    return clusterDgcExecutions[EngineContext::ThreadPool()->ThreadFrameIndex()];
 }
 
-void MeshPassProcessor::Init(uint32_t multiPass)
+RHIDgcExecutionRef MeshPassProcessor::GetMeshDgcExecution()
 {
-    this->multiPass = multiPass;
-    for(auto& indirectBuffer : indirectBuffers)
+    return meshDgcExecutions[EngineContext::ThreadPool()->ThreadFrameIndex()];
+}
+
+void MeshPassProcessor::AddDrawCommand(const DrawCommand& drawCommand)
+{
+    // 按帧槽落账：命令本体一份，buffer钥匙=本帧槽（★12-15 j维退役：原逐j扇出随之消亡）。
+    // preprocess来源=本帧槽执行器（每实例恰一块；本段无执行器的pass该段range=0，命令不会被发）
+    const uint32_t frameIdx = EngineContext::ThreadPool()->ThreadFrameIndex();
+
+    RHIDgcExecutionRef meshRes = meshDgcExecutions[frameIdx];
+    RHIDgcExecutionRef clusterRes = clusterDgcExecutions[frameIdx];
+
+    DrawCommand command = drawCommand;
+    command.meshDgcStreamBuffer = dgcBuffers[frameIdx]->meshStreamBuffer.buffer;
+    command.meshDgcMetaBuffer = dgcBuffers[frameIdx]->meshMetaBuffer.buffer;
+    command.meshDgcPreprocessBuffer = meshRes ? meshRes->GetPreprocessBuffer() : nullptr;
+    command.clusterDgcStreamBuffer = dgcBuffers[frameIdx]->clusterStreamBuffer.buffer;
+    command.clusterDgcMetaBuffer = dgcBuffers[frameIdx]->clusterMetaBuffer.buffer;
+    command.clusterDgcPreprocessBuffer = clusterRes ? clusterRes->GetPreprocessBuffer() : nullptr;
+    drawCommands[frameIdx].emplace_back(command);
+}
+
+void MeshPassProcessor::Init()
+{
+    for(auto& dgcBuffers : dgcBuffers)
     {
-        indirectBuffer.clear();
-        for(int i = 0; i < multiPass; i++)
-        {
-            auto buffers = std::make_shared<MeshPassIndirectBuffers>();
-            buffers->clusterDrawInfoBuffer = EngineContext::RHI()->CreateBuffer({   // 纯GPU写，GPU_ONLY
-                .size = MAX_PER_FRAME_CLUSTER_SIZE * sizeof(MeshClusterDrawInfo),
-                .type = RESOURCE_TYPE_RW_BUFFER});
-            indirectBuffer.push_back(buffers);
-        }
+        dgcBuffers = std::make_shared<MeshPassDgcBuffers>();
     }
 }
 
-void MeshPassProcessor::Process(const std::vector<DrawBatch>& drawBatches)
+void MeshPassProcessor::Process(const std::vector<MeshBatch>& drawBatches)
 {
     ENGINE_TIME_SCOPE(MeshPassProcessor::Process);
 
     batches.clear();
-    drawGeometries.clear();
     drawCommands[EngineContext::ThreadPool()->ThreadFrameIndex()].clear();
-    meshDrawCommand.clear();
-    meshDrawInfo.clear();
-    clusterDrawCommand.clear();
-    clusterDrawInfo.clear();
-    clusterGroupDrawInfo.clear();
-
-    drawCommands[EngineContext::ThreadPool()->ThreadFrameIndex()].resize(multiPass);
+    slotClusterBudgetTotal = 0;                 // ★档位看门狗源复位（ΣclusterSize 本帧重累计）
 
     for(auto& batch : drawBatches)
     {
         OnCollectBatch(batch);
     }
 
-    for(auto& batch : batches)
+    // ===== 表2配方填写（★12-13对账刀：填写权归pass——OnFillRecipe父类固定骨架，binCol=子类构造声明身份）=====
+    OnFillRecipe();
+
+    // ★档位看门狗源累加（ΣclusterSize=GPU写行数理论上限）——12-13段级收集刀：批=A×段，同摆放N段批
+    // 会N倍重复累计→按primitiveID首见去重（每摆放恰一次；簇数=GetNaniteClusterRefCount摆放级）
     {
-        OnBuildDrawInfo(batch); 
+        std::unordered_set<uint32_t> seenNanite;
+        for(auto& batch : batches)
+            if(batch.flattenModel && batch.flattenModel->IsNanite() && seenNanite.insert(batch.primitiveID).second)
+                slotClusterBudgetTotal += batch.flattenModel->GetNaniteClusterRefCount();
     }
 
-    uint32_t pipelineIndex = 0;
-    for(auto& pair : drawGeometries)
+    const uint32_t frameIdx = EngineContext::ThreadPool()->ThreadFrameIndex();
+    // 唯一mesh DrawCommand（行域=[0,MAX_DGC_MESH_SEQUENCE_CAP)——实际执行行数=设备侧execCount治理
+    // （合成CS atomicAdd）；执行器=本帧槽实例（懒建于循环2首个caseA注册）；
+    // pipeline=initial管线仅预绑保底，真管线=EXECUTION_SET逐行取）
+    if (meshDgcExecutions[frameIdx])
     {
-        assert(pipelineIndex < MAX_PER_PASS_PIPELINE_STATE_COUNT);      // 限制最大的可能管线状态数目
+        DrawCommand drawCommand = {
+            .pipeline = meshDgcExecutions[frameIdx]->GetInitialPipeline(),
+            .meshDgcExecution = meshDgcExecutions[frameIdx],
+        };
+        AddDrawCommand(drawCommand);
+    }
+
+    // 唯一簇DrawCommand（行域=压档口径[0,MAX_DGC_SEQUENCE_CAP)——实际执行行数=设备侧
+    // execCount治理；pipeline=initial管线仅预绑保底——真管线由EXECUTION_SET token逐行取）
+    // ★刀5：判据=簇段执行器在（懒建于循环2首个nanite簇管线注册）——旧"名单非空"判据随
+    // 名单退役；无nanite批的pass零注册=零命令=零traversal消费（旧零工作组派发节点消亡）
+    if (clusterDgcExecutions[frameIdx])
+    {
+        DrawCommand drawCommand = {
+            .pipeline = clusterDgcExecutions[frameIdx]->GetInitialPipeline(),
+            .clusterDgcExecution = clusterDgcExecutions[frameIdx],
+        };
+        AddDrawCommand(drawCommand);
+    }
+
+
+
+    // ★12-15闪烁暴振修复：只清当前帧槽——j退役压平数组后"for(auto&)"误遍历全FIF槽
+    // （旧形态GetDgcBuffers()=当前帧槽multiPass vector恰安全），清零落在在飞帧
+    // 遍历原子累加中间=count中途截断=深度prepass缺块=gbuffer深度测试随机拒片=模型闪烁
+    CommitDrawCommands(dgcBuffers[frameIdx]);
+}
+
+void MeshPassProcessor::CommitDrawCommands(const std::shared_ptr<MeshPassDgcBuffers>& buffers)
+{
+    // ★刀4：mesh输入台上传退役——execCount清零保留（合成CS atomicAdd底座）
+    // （合成派发上界=C层primitiveInstanceCount；processSize/drawSize等死位已收编_reserved扩充池12-14）；行侧饱和门=合成shader slot<CAP（扩CAP两处同改）
+    // ★刀5：名单上传退役——traversal直吃C层票据，簇meta的count/execCount清零底座保留
+    MeshDgcMeta meshMeta = {};           // execCount=0（GPU原子域每帧重播种）
+    buffers->meshMetaBuffer.SetData(meshMeta);   // 引用版单参=clusterMetaBuffer同形态（两侧同构）
+
+    // 槽级count/execCount清零（traversal原子累加的底座）。
+    // stream行本身零CPU/GPU清零：紧凑槽[0,execCount)本帧全覆盖，count外槽位不被Execute执行
+    ClusterDgcMeta clusterMeta = {};
+    buffers->clusterMetaBuffer.SetData(clusterMeta);
+
+    // ΣclusterSize=GPU写"行"数的收集侧理论上限。超档时traversal饱和门
+    // 丢簇（视觉弹层），execCount封顶≤MAX_DGC_SEQUENCE_CAP无越界风险；持续超档=场景规模越过合同档位，
+    // 扩MAX_DGC_SEQUENCE_CAP（Definations.h + include/defines.glsl 两处同改）
+    if (slotClusterBudgetTotal > MAX_DGC_SEQUENCE_CAP)
+        printf("[DGC-1] WARN slotClusterBudget=%u > CAP=%u —— GPU写'行'可能超档，饱和门将丢簇（视觉弹层）\n",
+            slotClusterBudgetTotal, (uint32_t)MAX_DGC_SEQUENCE_CAP);
+}
+
+void MeshPassProcessor::Draw(RHICommandListRef command)
+{
+    auto& commands = drawCommands[EngineContext::ThreadPool()->ThreadFrameIndex()];
+
+    for(auto& drawCommand : commands)
+    {
+        const bool isMesh = drawCommand.meshDgcExecution != nullptr;   // mesh/cluster互斥=发射侧各填各的
+        if(!isMesh && !drawCommand.clusterDgcExecution) continue;      // dgc存在=唯一守卫（与Process发射侧同判据）
         
-        RHIGraphicsPipelineRef pipeline = OnCreatePipeline(pair.first);
-        if(pipeline)
-        {
-            OnBuildDrawCommands(pipelineIndex, pipeline, pair.second);
-            pipelineIndex++;
-        }
-    }
-
-    // 将准备好的全部数据提交给GPU端
-    IndirectSetting meshDrawSetting = {
-        .processSize = (uint32_t)meshDrawInfo.size(),
-        .pipelineStateSize = pipelineIndex,
-        .drawSize = 0,
-        .frustumCull = 0,
-        .occlusionCull = 0
-    };
-    IndirectSetting clusterDrawSetting = {
-        .processSize = (uint32_t)clusterDrawInfo.size(),
-        .pipelineStateSize = pipelineIndex,
-        .drawSize = 0,
-        .frustumCull = 0,
-        .occlusionCull = 0
-    };
-    IndirectSetting clusterGroupDrawSetting = {
-        .processSize = (uint32_t)clusterGroupDrawInfo.size(),
-        .pipelineStateSize = pipelineIndex,
-        .drawSize = 0,
-        .frustumCull = 0,
-        .occlusionCull = 0
-    };
-    processSizes[0] = meshDrawInfo.size();
-    processSizes[1] = clusterGroupDrawInfo.size();
-    processSizes[2] = clusterDrawInfo.size() + clusterGroupDrawInfo.size() * CLUSTER_GROUP_SIZE;
-
-    auto& passBuffers = GetIndirectBuffers();
-    for(auto& buffers : passBuffers)
-    {
-        // 填写cluster的间接绘制命令
-        // 每遍的索引只指向本遍自己的clusterDrawInfoBuffer，firstInstance为buffer内本地偏移（从0起算）
-        uint32_t localClusterOffset = 0;
-        clusterDrawCommand.clear();
-        for(uint32_t i = 0; i < pipelineIndex; i++)
-        {
-            clusterDrawCommand.push_back({
-                .vertexCount = CLUSTER_TRIANGLE_SIZE * 3,
-                .instanceCount = 0,
-                .firstVertex = 0,
-                .firstInstance = localClusterOffset
-            });
-            localClusterOffset += clusterCount[i];
-        }
-
-
-        buffers->meshDrawDataBuffer.SetData(&meshDrawSetting, sizeof(IndirectSetting), 0);
-        buffers->meshDrawDataBuffer.SetData(meshDrawInfo.data(), meshDrawInfo.size() * sizeof(IndirectMeshDrawInfo), sizeof(IndirectSetting));
-        buffers->meshDrawCommandBuffer.SetData(meshDrawCommand.data(), meshDrawCommand.size() * sizeof(RHIIndirectCommand), 0);
-
-        buffers->clusterDrawDataBuffer.SetData(&clusterDrawSetting, sizeof(IndirectSetting), 0);
-        buffers->clusterDrawDataBuffer.SetData(clusterDrawInfo.data(), clusterDrawInfo.size() * sizeof(IndirectClusterDrawInfo), sizeof(IndirectSetting));
-        buffers->clusterDrawCommandBuffer.SetData(clusterDrawCommand.data(), clusterDrawCommand.size() * sizeof(RHIIndirectCommand), 0);
-
-        buffers->clusterGroupDrawDataBuffer.SetData(&clusterGroupDrawSetting, sizeof(IndirectSetting), 0);
-        buffers->clusterGroupDrawDataBuffer.SetData(clusterGroupDrawInfo.data(), clusterGroupDrawInfo.size() * sizeof(IndirectClusterGroupDrawInfo), sizeof(IndirectSetting));
-    }
-}
-
-void MeshPassProcessor::Draw(RHICommandListRef command, uint32_t passIndex)
-{
-    for(auto& drawCommand : drawCommands[EngineContext::ThreadPool()->ThreadFrameIndex()][passIndex])
-    {
         command->SetGraphicsPipeline(drawCommand.pipeline);
-
-        if(drawCommand.meshCommandRange.size > 0)
-        {
-            command->DrawIndirect(
-                drawCommand.indirectMeshCommandBuffer, 
-                drawCommand.meshCommandOffset + drawCommand.meshCommandRange.begin * sizeof(RHIIndirectCommand), 
-                drawCommand.meshCommandRange.size);
-        }  
-
-        if(drawCommand.clusterCommandRange.size > 0)   
-        {
-            command->DrawIndirect(
-            drawCommand.indirectClusterCommandBuffer, 
-            drawCommand.clusterCommandOffset + drawCommand.clusterCommandRange.begin * sizeof(RHIIndirectCommand), 
-            drawCommand.clusterCommandRange.size);
-        }  
+        RHIGeneratedCommandsInfoEXT gen = {};
+        gen.streamBuffer             = isMesh ? drawCommand.meshDgcStreamBuffer      : drawCommand.clusterDgcStreamBuffer;
+        gen.streamSize               = isMesh ? MAX_DGC_MESH_SEQUENCE_CAP * sizeof(MeshDgcDrawRow)     : MAX_DGC_SEQUENCE_CAP * sizeof(ClusterDgcDrawRow);
+        gen.sequenceCountBuffer      = isMesh ? drawCommand.meshDgcMetaBuffer        : drawCommand.clusterDgcMetaBuffer;
+        gen.sequenceCountOffset      = isMesh ? offsetof(MeshDgcMeta, execCount)     : offsetof(ClusterDgcMeta, execCount);
+        gen.resource                 = isMesh ? drawCommand.meshDgcExecution              : drawCommand.clusterDgcExecution;
+        gen.preprocess               = isMesh ? drawCommand.meshDgcPreprocessBuffer  : drawCommand.clusterDgcPreprocessBuffer;
+        command->ExecuteGeneratedCommandsEXT(gen);
     }
 }
 
-void MeshPassProcessor::OnCollectBatch(const DrawBatch& batch)
+void MeshPassProcessor::OnCollectBatch(const MeshBatch& batch)
 {
-    // AddBatch(batch);
 }
 
-void MeshPassProcessor::OnBuildDrawInfo(const DrawBatch& batch)
+void MeshPassProcessor::OnFillRecipe()
+{
+}
+
+void MeshPassProcessor::FillRecipe(BinRecipe& r, const MeshBatch& batch)
+{
+    const ModelRef& model = batch.flattenModel;
+    const bool isNanite = model->IsNanite();
+    const MaterialRef& material = batch.material;
+
+    r.execSet = material ? RegisterMaterialPipeline(material, isNanite) : 0;    // 行@0执行集（本pass管线族注册）
+    r.materialID = material ? material->GetMaterialID() : 0;
+    auto vb = model->GetVertexBuffer();
+    r.vertexID = vb ? vb->vertexID : 0;
+    auto ibHolder = model->GetIndexBuffer();
+    r.indexID = ibHolder ? ibHolder->indexID : 0;
+    RHIBufferRef ib = ibHolder ? ibHolder->buffer : nullptr;
+    r.ibAddr = ib ? ib->GetAddress() : 0;               // 整IB设备地址（EmitSectionEntry同款口径）
+    r.ibSize = ib ? (uint32_t)ib->GetInfo().size : 0;
+    r.indexType = ib ? 1u : 0u;                         // VK_INDEX_TYPE_UINT32（emit_draw.comp同款）
+    r.indexCount = model->Section(batch.sectionIndex).triangleCount * 3;
+    r.firstIndex = model->Section(batch.sectionIndex).firstIndex;
+    r.vertexOffset = 0;                                 // 现行口径
+}
+
+DrawPipelineState MeshPassProcessor::buildPipelineState(const MaterialRef& material, bool clusterRender)
 {
     DrawPipelineState pipelineState = {};
-    pipelineState.renderQueue       = batch.material->RenderQueue();
-    pipelineState.cullMode          = batch.material->CullMode();
-    pipelineState.fillMode          = batch.material->GetFillMode();
-    pipelineState.depthCompare      = batch.material->DepthCompare();
-    pipelineState.depthTest         = batch.material->DepthTest();
-    pipelineState.depthWrite        = batch.material->DepthWrite();
-    pipelineState.vertexShader      = batch.material->GetVertexShader() ? batch.material->GetVertexShader()->shader : nullptr;
-    pipelineState.geometryShader    = batch.material->GetGeometryShader() ? batch.material->GetGeometryShader()->shader : nullptr;
-    pipelineState.fragmentShader    = batch.material->GetFragmentShader() ? batch.material->GetFragmentShader()->shader : nullptr;
-    pipelineState.clusterRender     = (batch.clusterGroupID.begin > 0 || batch.clusterID.begin > 0) ? true : false;
-    pipelineState.meshRender        = !pipelineState.clusterRender;
-
-    DrawGeometryInfo info = {};
-    info.objectID                   = batch.objectID;
-    info.vertexID                   = batch.vertexBuffer->vertexID;
-    info.indexID                    = batch.indexBuffer->indexID;
-    info.indexCount                 = batch.indexBuffer->IndexNum();
-    info.clusterID                  = batch.clusterID;
-    info.clusterGroupID             = batch.clusterGroupID;
-
-    AddDrawInfo(pipelineState, info);
+    pipelineState.renderQueue       = material->RenderQueue();
+    pipelineState.cullMode          = material->CullMode();
+    pipelineState.fillMode          = material->GetFillMode();
+    pipelineState.depthCompare      = COMPARE_FUNCTION_LESS_EQUAL;
+    pipelineState.depthTest         = true;
+    pipelineState.depthWrite        = material->BlendMode() != BLEND_Translucent;   // 桶定死：TR桶不写深，其余写（skybox=OP桶写远平面深度1.0-ε=16处>0.99999f阈值契约值）
+    pipelineState.vertexShader      = material->GetVertexShader() ? material->GetVertexShader()->shader : nullptr;
+    pipelineState.geometryShader    = material->GetGeometryShader() ? material->GetGeometryShader()->shader : nullptr;
+    pipelineState.fragmentShader    = material->GetFragmentShader() ? material->GetFragmentShader()->shader : nullptr;
+    pipelineState.clusterRender     = clusterRender;
+    pipelineState.meshRender        = !clusterRender;
+    return pipelineState;
 }
 
 RHIGraphicsPipelineRef MeshPassProcessor::OnCreatePipeline(const DrawPipelineState& pipelineState)
@@ -212,86 +240,78 @@ RHIGraphicsPipelineRef MeshPassProcessor::OnCreatePipeline(const DrawPipelineSta
     return GraphicsPipelineCache::Get()->Allocate(pipelineInfo).pipeline;   // 构建可能失败返回空，则后续处理将放弃该pipelineState的绘制
 }
 
-void MeshPassProcessor::OnBuildDrawCommands(uint32_t pipelineIndex, RHIGraphicsPipelineRef pipeline, const std::vector<DrawGeometryInfo>& geometries)
+// 去重编址在Process循环（账本查询定位），本函数只管注册副作用
+// ——按帧槽懒建段执行器（RHIDgcExecution一体构造：文法+执行集+preprocess）+无条件调UpdatePipeline
+//（write-once在资源内部）。槽位分配一次永不改写（append-only=在飞帧读旧下标安全）；mesh行@0与簇
+// 名单cmd域共用同一编号（含洞无害——各Execute只引用自己段写过的槽）。执行集保留两物理对象
+//（mesh/cluster管线静态状态可能异族，混一簿踩UpdateIndirectExecutionSet静态状态一致性VUID）
+void MeshPassProcessor::RegisterPipeline(uint32_t pipelineIndex, RHIGraphicsPipelineRef pipeline, bool needMesh, bool needCluster)
 {
-    DrawCommand drawCommand = {
-        .pipeline = pipeline,
-
-        .meshCommandRange = { (uint32_t)meshDrawCommand.size(), 0 },    // begin 、size
-        .meshCommandOffset = 0,
-        //.indirectMeshCommandBuffer = buffers->meshDrawCommandBuffer.buffer,
-
-        .clusterCommandRange = { pipelineIndex, 1 },                    // 一个管线状态的cluster共用一个command
-        .clusterCommandOffset = 0,
-        //.indirectClusterCommandBuffer = buffers->clusterDrawCommandBuffer.buffer,
-    };
-
-    clusterCount[pipelineIndex] = 0; 
-    uint32_t meshCount = 0;
-    for(auto& geometry : geometries)
+    const uint32_t frameIdx = EngineContext::ThreadPool()->ThreadFrameIndex();
+    if (needMesh && !meshDgcExecutions[frameIdx])
     {
-        // 虚拟几何体 //////////////////////////////////////////////////////////
-        if(geometry.clusterGroupID.begin != 0)       
-        {
-            clusterCount[pipelineIndex] += geometry.clusterID.size;     // 仍然需要更新该管线状态下最大可能绘制的cluster数目
-            // for(uint32_t i = 0; i < geometry.clusterID.size; i++)    // 但是不需要把cluster信息直接提交给缓冲,
-            // {                                                        // 而是在GPU端处理group时负责添加
-            //     clusterDrawInfo.push_back({
-            //         .objectID = geometry.objectID,
-            //         .clusterID = geometry.clusterID.begin + i,
-            //         .commandID = pipelineIndex                     
-            //     });
-            // }
-
-            for(uint32_t i = 0; i < geometry.clusterGroupID.size; i++)
-            {
-                clusterGroupDrawInfo.push_back({
-                    .objectID = geometry.objectID,
-                    .clusterGroupID = geometry.clusterGroupID.begin + i,
-                    .commandID = pipelineIndex
-                });
-            }
-        }
-        // 分簇 //////////////////////////////////////////////////////////
-        else if(geometry.clusterID.begin != 0)       
-        {
-            clusterCount[pipelineIndex] += geometry.clusterID.size;
-            for(uint32_t i = 0; i < geometry.clusterID.size; i++)
-            {
-                clusterDrawInfo.push_back({
-                    .objectID = geometry.objectID,
-                    .clusterID = geometry.clusterID.begin + i,
-                    .commandID = pipelineIndex                     
-                });
-            }
-        }
-        // 常规渲染 //////////////////////////////////////////////////////////
-        else                                        
-        {
-            // 一个Info对应一个command，剔除就是将instanceCount置为0
-            // CommandBuffer每遍只有一个，
-            meshDrawInfo.push_back({
-                .objectID = geometry.objectID, 
-                .commandID = (uint32_t)meshDrawCommand.size()
-            });
-            meshDrawCommand.push_back({
-                .vertexCount = geometry.indexCount,
-                .instanceCount = 1,                     // TODO 使用同一个顶点和索引缓冲的还能进一步合并？
-                .firstVertex = 0,                       // 间接绘制里这样的多个indirect command 有多大的开销？
-                .firstInstance = geometry.objectID      // 这里改成vertexID确实可以直接做到，但是缺少材质
-            });
-            meshCount++;
-        }
+        RHIDgcExecutionInfo info = {};
+        info.initialPipeline  = pipeline;                    // 创建当事人（文法layout+执行集initial+预绑保底）
+        info.capacity         = MAX_PER_PASS_PIPELINE_STATE_COUNT;
+        info.maxSequenceCount = MAX_DGC_MESH_SEQUENCE_CAP;
+        info.maxDrawCount     = 1;
+        info.streamStride     = sizeof(MeshDgcDrawRow);   // 64B
+        info.tokenCount       = 4;
+        for (uint32_t i = 0; i < 4; i++) info.tokens[i] = MESH_DGC_TOKENS[i];
+        meshDgcExecutions[frameIdx] = EngineContext::RHI()->CreateDgcExecution(info);
     }
-    drawCommand.meshCommandRange.size = meshCount;  
-
-    // 将复制size份连接起来
-    auto& indirectBuffers = GetIndirectBuffers();
-    for(int i = 0; i < indirectBuffers.size(); i++)
+    if (needCluster && !clusterDgcExecutions[frameIdx])
     {
-        drawCommand.indirectMeshCommandBuffer = indirectBuffers[i]->meshDrawCommandBuffer.buffer;
-        drawCommand.indirectClusterCommandBuffer = indirectBuffers[i]->clusterDrawCommandBuffer.buffer;
-        AddDrawCommand(drawCommand, i);
+        RHIDgcExecutionInfo info = {};
+        info.initialPipeline  = pipeline;
+        info.capacity         = MAX_PER_PASS_PIPELINE_STATE_COUNT;
+        info.maxSequenceCount = MAX_DGC_SEQUENCE_CAP;
+        info.maxDrawCount     = 1;
+        info.streamStride     = sizeof(ClusterDgcDrawRow);   // 32B
+        info.tokenCount       = 2;
+        for (uint32_t i = 0; i < 2; i++) info.tokens[i] = CLUSTER_DGC_TOKENS[i];
+        clusterDgcExecutions[frameIdx] = EngineContext::RHI()->CreateDgcExecution(info);
     }
+
+    if (needMesh)    meshDgcExecutions[frameIdx]->UpdatePipeline(pipelineIndex, pipeline);       // write-once内部
+    if (needCluster) clusterDgcExecutions[frameIdx]->UpdatePipeline(pipelineIndex, pipeline);
+}
+
+// 帧首剔除链刀4+12-12统一刀：循环2按列注册caseA材质管线（配方execSet来源）——管线族=子类OnCreatePipeline
+// （buildPipelineState(material,clusterRender)的段级管线状态；clusterRender=true基底=簇vert）；
+// dgcPipelines去重编址=Process循环同款；执行器目标按flavor翻（执行器存在即本pass有对应段事务=DrawCommand发射守卫）
+uint32_t MeshPassProcessor::RegisterMaterialPipeline(const MaterialRef& material, bool clusterRender)
+{
+    const uint64_t mapKey = (uint64_t)material->GetMaterialID() << 1 | clusterRender;    // 复合键：同材质mesh/簇双身份分账
+    auto mit = materialPipelineMap.find(mapKey);
+    uint32_t pipelineIndex = 0;
+    RHIGraphicsPipelineRef pipeline;
+
+    if(mit != materialPipelineMap.end())
+    {
+        pipelineIndex = mit->second;
+        pipeline = dgcPipelines[pipelineIndex];
+    }
+    else
+    {
+        DrawPipelineState pipelineState = buildPipelineState(material, clusterRender);
+        pipeline = OnCreatePipeline(pipelineState);
+        if(!pipeline) return 0;                             // 构建失败=Process循环同款放弃（桶不存在=零绘制）
+
+        auto pit = std::find(dgcPipelines.begin(), dgcPipelines.end(), pipeline);
+        if(pit == dgcPipelines.end())
+        {
+            pipelineIndex = (uint32_t)dgcPipelines.size();
+            assert(pipelineIndex < MAX_PER_PASS_PIPELINE_STATE_COUNT);      // ≤64恰执行集容量+位图位宽
+            dgcPipelines.push_back(pipeline);
+        }
+        else
+            pipelineIndex = (uint32_t)(pit - dgcPipelines.begin());
+
+        materialPipelineMap[mapKey] = pipelineIndex;
+    }
+
+    RegisterPipeline(pipelineIndex, pipeline, !clusterRender, clusterRender);
+    return pipelineIndex;
 }
 

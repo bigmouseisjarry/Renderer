@@ -6,9 +6,6 @@
 #include "Function/Render/RHI/RHIStructs.h"
 #include "TryGetComponent.h"
 
-CEREAL_REGISTER_TYPE(VolumeLightComponent)
-CEREAL_REGISTER_POLYMORPHIC_RELATION(Component, VolumeLightComponent)
-
 VolumeLightComponent::~VolumeLightComponent()
 {
     if(!EngineContext::Destroyed() && volumeLightID != 0) EngineContext::RenderResource()->ReleaseVolumeLightID(volumeLightID);

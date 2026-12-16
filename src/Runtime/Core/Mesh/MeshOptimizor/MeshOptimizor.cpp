@@ -4,17 +4,21 @@
 #include <cstdint>
 #include <vector>
 
-bool MeshOptimizor::RemapMesh(MeshRef mesh)
+bool MeshOptimizor::RemapMesh(MeshRef mesh, std::vector<uint32_t>* vertexLabels)
 {
+	if(!mesh || mesh->index.empty() || mesh->position.empty()) return false;	// 空网格守卫（缺index/position即无焊接意义，旧版直踩空数据）
+
 	bool ret = false;
 	uint32_t indexCount = mesh->index.size();
 	uint32_t vertexCount = mesh->position.size();
+	if(vertexLabels && vertexLabels->size() != vertexCount) return false;		// 标签列与顶点不同序=调用方错误，拒绝焊接
 
 	//重映射，消除冗余顶点
 	uint32_t newVertexCount;
 	{
-		//生成重映射表
-		std::vector<uint32_t> remap(indexCount); // allocate temporary memory for the remap table
+		//生成重映射表（meshoptimizer头文件契约：destination须容纳vertex_count个元素——
+		//旧indexCount分配靠"引用齐全时V<=I"的pigeonhole侥幸掩护，源网格带未引用顶点即越界写）
+		std::vector<uint32_t> remap(vertexCount);
 		//newVertexCount = meshopt_generateVertexRemap(remap.data(), mesh->index.data(), indexCount, mesh->position.data(), vertexCount, sizeof(Vec3));
 
 		std::vector<meshopt_Stream> streams(1);
@@ -34,6 +38,13 @@ bool MeshOptimizor::RemapMesh(MeshRef mesh)
 			streams.back().data = mesh->normal.data();
 			streams.back().size = sizeof(Vec3);
 			streams.back().stride = sizeof(Vec3);
+		}
+		if(vertexLabels)	// 材质标签列：进键——标签不同的同位顶点不焊=材质缝wedge化
+		{
+			streams.emplace_back();
+			streams.back().data = vertexLabels->data();
+			streams.back().size = sizeof(uint32_t);
+			streams.back().stride = sizeof(uint32_t);
 		}
 		newVertexCount = meshopt_generateVertexRemapMulti(remap.data(), mesh->index.data(), indexCount, vertexCount, streams.data(), streams.size());
 
@@ -80,6 +91,11 @@ bool MeshOptimizor::RemapMesh(MeshRef mesh)
             meshopt_remapVertexBuffer(mesh->boneWeight.data(), mesh->boneWeight.data(), vertexCount, sizeof(Vec4), remap.data());
             mesh->boneWeight.resize(newVertexCount);
         }	
+        if(vertexLabels)     // 标签列随焊接remap（u32通道，meshopt_remapVertexBuffer按stride搬运）
+        {
+        	meshopt_remapVertexBuffer(vertexLabels->data(), vertexLabels->data(), vertexCount, sizeof(uint32_t), remap.data());
+        	vertexLabels->resize(newVertexCount);
+        }
 	}
 
 	return ret;
@@ -100,37 +116,74 @@ bool MeshOptimizor::OptimizeMesh(MeshRef mesh)
 	return ret;
 }
 
-float MeshOptimizor::SimplifyMesh(
-    MeshRef mesh,
-    float threshold,
-    float targetError, 
-    std::vector<uint32_t>& newIndex)
+float MeshOptimizor::SimplifyMeshUpdate(MeshRef mesh, size_t targetIndexCount, float targetError,
+	const std::vector<unsigned char>* vertexLock, bool lockBorder, unsigned int extraOptions)
 {
-	//网格简化，meshopt_SimplifyLockBorder保边缘
+	if(mesh->index.empty() || mesh->position.empty()) return 0.f;
 
-	//float			threshold = 0.2f;
-	//float			targetError = 1e-2f;
-	size_t			targetIndexCount = size_t(float(mesh->index.size()) * threshold);
-	unsigned int	options = meshopt_SimplifyLockBorder; 
-	//unsigned int	options = 0; // meshopt_SimplifyX flags, 0 is a safe default
-	float			lodError = 0.f;
-	uint32_t		newIndexCount;
+	// 属性AoS临时打包（WithUpdate逐顶点attributeCount个float连续；权重=属性间及对位置的相对优先级）
+	const bool hasNormal = mesh->HasNormal();
+	const bool hasTexCoord = mesh->HasTexCoord();
+	const uint32_t attributeCount = (hasNormal ? 3u : 0u) + (hasTexCoord ? 2u : 0u);
 
-	newIndex.resize(mesh->index.size());
-	newIndexCount = meshopt_simplify(
-		newIndex.data(), 
-		mesh->index.data(), 
-		mesh->index.size(), 
-		(float*)&mesh->position[0], 
+	std::vector<float> attributes;
+	std::vector<float> weights;
+	if(attributeCount > 0)
+	{
+		attributes.resize(mesh->position.size() * attributeCount);
+		weights.assign(attributeCount, 1.0f);
+		for(uint32_t i = 0; i < mesh->position.size(); i++)
+		{
+			float* attr = attributes.data() + i * attributeCount;
+			if(hasNormal)
+			{
+				attr[0] = mesh->normal[i](0); attr[1] = mesh->normal[i](1); attr[2] = mesh->normal[i](2);
+				attr += 3;
+			}
+			if(hasTexCoord)
+			{
+				attr[0] = mesh->texCoord[i](0); attr[1] = mesh->texCoord[i](1);
+			}
+		}
+	}
+
+	float lodError = 0.f;
+	size_t newIndexCount = meshopt_simplifyWithUpdate(
+		mesh->index.data(),
+		mesh->index.size(),
+		(float*)&mesh->position[0],
 		mesh->position.size(), sizeof(Vec3),
-		targetIndexCount, targetError, options, &lodError);
+		attributeCount > 0 ? attributes.data() : nullptr,
+		attributeCount * sizeof(float),
+		attributeCount > 0 ? weights.data() : nullptr,
+		attributeCount,
+		vertexLock ? vertexLock->data() : nullptr,         // 软边界模式=Priority flags数组；否则LockBorder拓扑锁覆盖
+		targetIndexCount,
+		targetError,
+		(lockBorder ? meshopt_SimplifyLockBorder : 0u) | meshopt_SimplifyErrorAbsolute | extraOptions,
+		&lodError);
 
-	newIndex.resize(newIndexCount);
+	mesh->index.resize(newIndexCount);
 
-	//LOG_DEBUG("SimplifyMesh: try to reduce index size from %d to %d, target error %f, result [%d, %f]\n", 
-	//		(uint32_t)mesh->index.size(), (uint32_t)targetIndexCount, targetError, newIndexCount, lodError);
+	// 属性散回（联立解的结果；零权重通道不更新——本函数全1.0全更新）
+	if(attributeCount > 0)
+	{
+		for(uint32_t i = 0; i < mesh->position.size(); i++)
+		{
+			const float* attr = attributes.data() + i * attributeCount;
+			if(hasNormal)
+			{
+				mesh->normal[i](0) = attr[0]; mesh->normal[i](1) = attr[1]; mesh->normal[i](2) = attr[2];
+				attr += 3;
+			}
+			if(hasTexCoord)
+			{
+				mesh->texCoord[i](0) = attr[0]; mesh->texCoord[i](1) = attr[1];
+			}
+		}
+	}
 
-	return lodError;
+	return lodError;    // 线性、世界单位（meshopt内部已sqrt）
 }
 
 float MeshOptimizor::SimplifyMeshSloppy(

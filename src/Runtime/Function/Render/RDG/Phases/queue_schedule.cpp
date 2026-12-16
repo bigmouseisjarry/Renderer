@@ -168,7 +168,8 @@ void QueueSchedule::schedule_with_heft(RDGDependencyGraphRef graph)
         successors[pass] = dependency_analysis.get_dependent_by_passes(pass);
 
     // ---- 权重（快照化的历史耗时）----
-    // 快照每300帧刷新一次（刷新帧存在一次性重排迁移开销）
+    // 快照每100帧刷新一次（WAR排查提频——刷新帧=重排迁移帧=episodic窗口开门点，
+    // 提频让审计/syncval在短跑内确定性捕获；毕还原300）
     static std::unordered_map<std::string, double> s_weightSnapshot;
     static uint32_t s_snapshotAge = 0;
     if (s_snapshotAge == 0)

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "Core/Serialize/Serializable.h"
 #include "Core/Util/IndexAlloctor.h"
 #include "Function/Framework/Component/CameraComponent.h"
 #include "Function/Framework/Component/DirectionalLightComponent.h"
@@ -8,25 +7,18 @@
 #include "Function/Framework/Component/SkyboxComponent.h"
 #include "Function/Framework/Component/VolumeLightComponent.h"
 #include "Function/Framework/Entity/Entity.h"
-#include "Resource/Asset/Asset.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
-class Scene : public Asset, public std::enable_shared_from_this<Scene>
+class Scene : public std::enable_shared_from_this<Scene>
 {
 public:
     Scene() = default;
     Scene(std::string name) : name(name) { }
     ~Scene() {};
-
-    virtual std::string GetAssetTypeName() override 		{ return "Scene Asset"; }
-    virtual AssetType GetAssetType() override               { return ASSET_TYPE_SCENE; }
-
-    virtual void OnLoadAsset() override;
-    virtual void OnSaveAsset() override;
 
     void Tick(float deltaTime);
 
@@ -68,13 +60,4 @@ protected:
     std::vector<std::shared_ptr<Entity>> entities;
 
     IndexAlloctor idAlloctor = IndexAlloctor(UINT32_MAX);
-
-private:
-    BeginSerailize()
-    SerailizeBaseClass(Asset)
-    SerailizeEntry(name)
-    SerailizeEntry(entities)
-    for(auto& entity : entities) entity->scene = weak_from_this();
-    SerailizeEntry(idAlloctor)
-    EndSerailize
 };

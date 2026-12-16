@@ -14,7 +14,7 @@ void main()
     ivec2 pixel     = ivec2(gl_GlobalInvocationID.xy);
     vec2 uv         = ScreenPixToUV(pixel); 
 
-    uint objectID   = FetchObjectIDTex(pixel);
+    uint primitiveInstanceID   = FetchPrimitiveInstanceIDTex(pixel);
     vec2 velocity   = FetchVelocityTex(pixel);
     vec3 normal     = DecodeGBufferNormal(texelFetch(CURRENT_NORMAL, pixel, 0).xyz); // 这里的法线其实不应该用G-Buffer里带法线贴图的结果
 
@@ -23,9 +23,9 @@ void main()
     Reproject(
         pixel, 
         velocity,
-        objectID,
+        primitiveInstanceID,
         normal,
-        OBJECT_ID[1],
+        PRIMITIVE_INSTANCE_ID[1],
         HISTORY_NORMAL,
         prevUV,
         prevPixel);

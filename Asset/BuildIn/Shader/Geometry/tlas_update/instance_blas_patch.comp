@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+// ★薄顶盖IMPLICIT转正（11-28，UE AllocateBLASCS缩水版）：BL build回写地址 → TLAS实例引用字段的GPU链patch。
+// CPU零地址知识：实例buffer的accelerationStructureReference由本CS在本帧build回写后覆写
+// （同流：BL build → 屏障AS→SHADER_READ → 本CS → 屏障UAV→AS → TLAS build）。
+// modelRow旁表：实例i→薄顶盖回写表行号（0xFFFFFFFF=非薄顶盖实例，跳过）
+
+#include "include/common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC { uint instanceCount; } pc;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if(i >= pc.instanceCount) return;
+
+    uint row = INSTANCE_MODEL_ROWS.instanceModelRow[i];
+    if(row == 0xFFFFFFFFu) return;
+
+    uvec2 address = THIN_CAP_WRITEBACK.thinCapWriteback[row];   // 本帧build在staging arena内的产出地址
+    TLAS_INSTANCE_WORDS.tlasInstanceWords[i * 16u + 14u] = address.x;
+    TLAS_INSTANCE_WORDS.tlasInstanceWords[i * 16u + 15u] = address.y;
+}

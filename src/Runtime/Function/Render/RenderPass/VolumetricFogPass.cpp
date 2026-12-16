@@ -71,9 +71,11 @@ void VolumetricFogPass::Build(RDGBuilder& builder)
 
         RDGComputePassHandle pass0 = builder.CreateComputePass(GetName() + " Light Injection")
             .RootSignature(rootSignature)
-            .Shaders({computeShader[0].shader})          
+            .Shaders({computeShader[0].shader})
             .ReadWrite(2, SET2_BINDING_TILE_LIGHTS, 0, builder.GetBuffer("Tile Lights"))
             .ReadWrite(2, SET2_BINDING_FOG_VOXEL_CURRENT, 0, voxelRaw, VIEW_TYPE_3D)
+            // light_injection经RTShadow间接遍历TLAS(light.glsl:104)
+            .ReadAccelerationStructure(2, SET2_BINDING_TLAS, builder.GetBuffer("TLAS Storage"))
             .Execute([&](RDGPassContext context) {       
 
                 RHICommandListRef command = context.command; 

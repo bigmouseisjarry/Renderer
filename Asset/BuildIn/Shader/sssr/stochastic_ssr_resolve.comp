@@ -38,7 +38,7 @@ void main()
 	// 采样G Buffer信息 ////////////////////////////////////////////////////////////////////////////////////
     float depth = FetchDepthTex(pixel);
     vec4 worldPos = DepthToWorld(uv); 
-    if(depth == 1.0f)
+    if(depth > 0.99999f)   // 阈值化同gi_merge（12-09黑楔案）
     {
         imageStore(SSSR_RESOLVE, pixel, vec4(0.0f));
         return;

@@ -11,9 +11,6 @@
 #include <stb/stb_image.h>
 #include <vector>
 
-CEREAL_REGISTER_TYPE(Texture)
-CEREAL_REGISTER_POLYMORPHIC_RELATION(Asset, Texture)
-
 BindlessSlot TextureTypeToBindlessSlot(TextureType type)
 {
     BindlessSlot slot;
@@ -79,12 +76,6 @@ Texture::~Texture()
     if(!EngineContext::Destroyed() && textureID != 0) EngineContext::RenderResource()->ReleaseBindlessID(textureID, TextureTypeToBindlessSlot(textureType));
 }
 
-void Texture::OnLoadAsset()
-{   
-    if(paths.size() > 0)    LoadFromFile();
-    else                    InitRHI();
-}
-
 // 创建空纹理
 void Texture::InitRHI()
 {
@@ -141,9 +132,20 @@ void Texture::LoadFromFile()
         EngineContext::File()->LoadBinary(paths[i], data);
 
         int targetChannel = FormatChanelCounts(format);
-        int width, height, channels;
-        stbi_info_from_memory(data.data(), data.size(), &width, &height, &channels);
-        stbi_uc* pixels = stbi_load_from_memory(data.data(), data.size(), &width, &height, &channels, targetChannel);   // 这个函数非常慢,10~100ms
+        int width = 1, height = 1, channels = 4;    // 安全默认值：加载失败时保持1×1
+        stbi_uc* pixels = nullptr;
+        bool fallback = false;
+        if(data.size() > 0)
+        {
+            stbi_info_from_memory(data.data(), data.size(), &width, &height, &channels);
+            pixels = stbi_load_from_memory(data.data(), data.size(), &width, &height, &channels, targetChannel);   // 这个函数非常慢,10~100ms
+        }
+        if(!pixels || width <= 0 || height <= 0)   // v2：加载失败兜底1×1品红（loadMaterials踢掉后强制加载暴露的路径）
+        {
+            width = 1; height = 1;
+            fallback = true;
+            ENGINE_LOG_WARN("Texture load failed, fallback 1x1: {}", paths[i]);
+        }
         uint32_t bufferSize = width * height * sizeof(uint8_t) * targetChannel;
 
         // bool is16Bit = stbi_is_16_bit_from_memory(data.data(), data.size());
@@ -174,10 +176,19 @@ void Texture::LoadFromFile()
             .creationFlag = BUFFER_CREATION_PERSISTENT_MAP
         };
         RHIBufferRef stagingBuffer = EngineContext::RHI()->CreateBuffer(bufferInfo);
-        memcpy(stagingBuffer->Map(), pixels, bufferSize);
+        if(fallback)
+        {
+            // 品红=显眼调试色（1×1×targetChannel）
+            uint8_t magenta[16] = { 0xFF, 0x00, 0xFF, 0xFF };
+            memcpy(stagingBuffer->Map(), magenta, std::min(bufferSize, (uint32_t)sizeof(magenta)));
+        }
+        else
+        {
+            memcpy(stagingBuffer->Map(), pixels, bufferSize);
+        }
         EngineContext::RHI()->GetImmediateCommand()->CopyBufferToTexture(stagingBuffer, 0, texture, { TEXTURE_ASPECT_COLOR, 0, i, 1 });
 
-        stbi_image_free(pixels);
+        if(!fallback) stbi_image_free(pixels);
     }
 
     // 生成mip，转到SRV状态

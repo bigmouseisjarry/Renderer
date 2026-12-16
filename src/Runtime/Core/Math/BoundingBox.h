@@ -1,6 +1,5 @@
 #pragma once
 
-#include "Core/Serialize/Serializable.h"
 #include "Math.h"
 
 //AABB和视锥剔除参照Picolo
@@ -25,14 +24,6 @@ private:
     Vec3 halfExtent = Vec3::Zero();
     Vec3 maxCorner = Vec3::Constant(std::numeric_limits<float>::max());
     Vec3 minCorner = Vec3::Constant(std::numeric_limits<float>::min());
-
-private:
-    BeginSerailize()
-    SerailizeEntry(center)
-    SerailizeEntry(halfExtent)
-    SerailizeEntry(maxCorner)
-    SerailizeEntry(minCorner)
-    EndSerailize
 };
 
 struct Frustum
@@ -82,15 +73,11 @@ struct BoundingBox
 
     void Merge(const Vec3& point)
     {
-        minBound = point.cwiseMin(minBound).array().floor();
-        maxBound = point.cwiseMax(maxBound).array().ceil();
+        // 12-02：去掉向外的floor/ceil取整（旧写法把盒撑到整数格——单位尺度模型的节点盒被撑成整立方体，
+        // SortNodes按盒中心排序失效）。现存调用方=NaniteHierarchy节点盒并集，需要的就是精确min/max
+        minBound = point.cwiseMin(minBound);
+        maxBound = point.cwiseMax(maxBound);
     }
-
-private:
-    BeginSerailize()
-    SerailizeEntry(maxBound)
-    SerailizeEntry(minBound)
-    EndSerailize
 };
 
 struct BoundingSphere
@@ -115,12 +102,6 @@ struct BoundingSphere
     BoundingSphere(const AxisAlignedBox& box);
 
     BoundingSphere operator+(const BoundingSphere& other);
-
-private:
-    BeginSerailize()
-    SerailizeEntry(center)
-    SerailizeEntry(radius)
-    EndSerailize
 };
 
 Frustum CreateFrustumFromMatrix(Mat4 mat,

@@ -16,6 +16,10 @@ void PathTracingPass::Init()
     sbtInfo.AddRayGenGroup(rayGenShader.shader);
     sbtInfo.AddHitGroup(closestHitShader.shader, nullptr, nullptr);
     sbtInfo.AddMissGroup(rayMissShader.shader);
+    // v2SBT hit区铺record（容量+payload来自RT域manager），管线创建后注册回manager收payload喂数
+    auto rayTraceManager = EngineContext::Render()->GetRayTraceManager();
+    sbtInfo.hitRecordCount       = rayTraceManager->GetRTRecordCapacity();
+    sbtInfo.hitRecordPayloadSize = sizeof(RTRecordRow);
     RHIShaderBindingTableRef sbt = EngineContext::RHI()->CreateShaderBindingTable(sbtInfo);
 
     RHIRootSignatureInfo rootSignatureInfo = {};
@@ -29,6 +33,7 @@ void PathTracingPass::Init()
     pipelineInfo.rootSignature              = rootSignature;
     pipelineInfo.shaderBindingTable         = sbt;
     rayTracingPipeline   = backend->CreateRayTracingPipeline(pipelineInfo);
+    rayTraceManager->RegisterRayTracingPipeline(rayTracingPipeline);
 
     Extent2D extent = EngineContext::Render()->GetWindowsExtent();
     historyColorTex = EngineContext::RHI()->CreateTexture({
@@ -55,7 +60,7 @@ void PathTracingPass::Build(RDGBuilder& builder)
         RDGRayTracingPassHandle pass = builder.CreateRayTracingPass(GetName())
         .RootSignature(rootSignature)
         .Shaders({rayGenShader.shader, rayMissShader.shader, closestHitShader.shader})   
-        .ReadAccelerationStructure(builder.GetBuffer("TLAS Storage"))     
+        .ReadAccelerationStructure(2, SET2_BINDING_TLAS, builder.GetBuffer("TLAS Storage"))
         .ReadWrite(2, SET2_BINDING_PT_A, 0, outColor)
         .ReadWrite(2, SET2_BINDING_PT_B, 0, historyColor)
         .Execute([&](RDGPassContext context) {       

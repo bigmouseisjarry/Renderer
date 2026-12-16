@@ -1,8 +1,6 @@
 #pragma once
 
-#include "Core/Serialize/Serializable.h"
 #include "Function/Render/RHI/RHIStructs.h"
-#include "Resource/Asset/Asset.h"
 #include <array>
 #include <cstdint>
 #include <initializer_list>
@@ -17,19 +15,14 @@ enum TextureType{
     TEXTURE_TYPE_MAX_ENUM,  //
 };
 
-class Texture : public Asset
+class Texture
 {
 public:
-    Texture(const std::string& path, RHIFormat format = FORMAT_R8G8B8A8_SRGB);	
+    Texture(const std::string& path, RHIFormat format = FORMAT_R8G8B8A8_SRGB);
     Texture(const std::vector<std::string>& paths, TextureType type);
     Texture(TextureType type, RHIFormat format, Extent3D extent, uint32_t arrayLayer = 1, uint32_t mipLevels = 0,
             std::initializer_list<QueueType> concurrentFamilies = {});
     ~Texture();
-
-    virtual std::string GetAssetTypeName() override 			{ return "Texture Asset"; }
-    virtual AssetType GetAssetType() override                   { return ASSET_TYPE_TEXTURE; }
-
-    virtual void OnLoadAsset() override;
 
     TextureType GetTextureType()                                { return textureType; }
 
@@ -61,17 +54,5 @@ protected:
 
 private:
     Texture() = default;
-
-    BeginSerailize()
-    SerailizeBaseClass(Asset)
-    SerailizeEntry(paths)
-    SerailizeEntry(textureType)
-    SerailizeEntry(format)
-    SerailizeEntry(extent)
-    SerailizeEntry(mipLevels)
-    SerailizeEntry(arrayLayer)
-    EndSerailize
-
-    EnableAssetEditourUI()
 };
 using TextureRef = std::shared_ptr<Texture>;

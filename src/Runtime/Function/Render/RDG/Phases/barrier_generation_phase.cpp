@@ -130,6 +130,89 @@ std::vector<BarrierGenerationPhase::TextureSubrangeGroup> BarrierGenerationPhase
     return groups;
 }
 
+std::vector<BarrierGenerationPhase::BufferSubrangeGroup> BarrierGenerationPhase::compute_buffer_subrange_groups(
+    const BufferStateTracker& tracker, const ResourceAccessInfo& access) const
+{
+    // 展开站保证from/to已具体化（size=0→全量）；钳到buffer界内（防御越界声明）
+    const uint32_t from = access.buffer_from >= tracker.buffer_size ? tracker.buffer_size
+        : static_cast<uint32_t>(access.buffer_from);
+    const uint32_t to = access.buffer_to >= tracker.buffer_size ? tracker.buffer_size
+        : static_cast<uint32_t>(access.buffer_to);
+    assert(to > from);
+
+    // 访问范围∩区间列线性扫：相邻同(state,frequency)段直接并段（纹理"竖向融合"的1D天然形态）
+    // ——单段tracker（常规路径）恒塌缩为1段整范围，屏障条数与旧单态路径一致
+    std::vector<BufferSubrangeGroup> groups;
+    for (const BufferRangeState& seg : tracker.ranges)
+    {
+        if (seg.to <= from) continue;
+        if (seg.from >= to) break;
+
+        const uint32_t lo = seg.from < from ? from : seg.from;
+        const uint32_t hi = seg.to > to ? to : seg.to;
+
+        if (!groups.empty())
+        {
+            BufferSubrangeGroup& tail = groups.back();
+            if (tail.state == seg.state && tail.frequency == seg.frequency && tail.to == lo)
+            {
+                tail.to = hi;
+                continue;
+            }
+        }
+        groups.push_back(BufferSubrangeGroup{ seg.state, seg.frequency, lo, hi });
+    }
+    return groups;
+}
+
+void BarrierGenerationPhase::carve_buffer_range(BufferStateTracker& tracker, const ResourceAccessInfo& access,
+    RHIResourceState state, uint32_t frequency, bool merge_frequency)
+{
+    const uint32_t from = access.buffer_from >= tracker.buffer_size ? tracker.buffer_size
+        : static_cast<uint32_t>(access.buffer_from);
+    const uint32_t to = access.buffer_to >= tracker.buffer_size ? tracker.buffer_size
+        : static_cast<uint32_t>(access.buffer_to);
+    if (to <= from) return;
+
+    // 三段式雕刻：命中段前残/新段/后残；OR账本与纹理同规（merge时并旧段频率——保守，
+    // 旧段可能属更早pass的状态时代，宽掩码无害）
+    std::vector<BufferRangeState> carved;
+    carved.reserve(tracker.ranges.size() + 2);
+    for (const BufferRangeState& seg : tracker.ranges)
+    {
+        if (seg.to <= from || seg.from >= to)
+        {
+            carved.push_back(seg);
+            continue;
+        }
+        if (seg.from < from)
+            carved.push_back(BufferRangeState{ seg.from, from, seg.state, seg.frequency });
+        carved.push_back(BufferRangeState{
+            seg.from < from ? from : seg.from,
+            seg.to > to ? to : seg.to,
+            state,
+            merge_frequency ? (seg.frequency | frequency) : frequency });
+        if (seg.to > to)
+            carved.push_back(BufferRangeState{ to, seg.to, seg.state, seg.frequency });
+    }
+
+    // 接缝合并：相邻同(state,frequency)并段（含新雕段与两侧老段）
+    tracker.ranges.clear();
+    for (const BufferRangeState& seg : carved)
+    {
+        if (!tracker.ranges.empty())
+        {
+            BufferRangeState& tail = tracker.ranges.back();
+            if (tail.to == seg.from && tail.state == seg.state && tail.frequency == seg.frequency)
+            {
+                tail.to = seg.to;
+                continue;
+            }
+        }
+        tracker.ranges.push_back(seg);
+    }
+}
+
 BarrierGenerationPhase::BarrierGenerationPhase(
     const QueueSchedule& queue_schedule,
     const PassBindingPhase& binding_phase,
@@ -220,10 +303,21 @@ void BarrierGenerationPhase::on_execute(RDGDependencyGraphRef graph, PerFrameCom
         }
     });
 
+    // 物理buffer双节点守卫（与纹理同款）：两RDG节点绑同一物理buffer时registry键互踩
+    // （末触者终态覆盖前者），imported区间记载直接失真
+    std::unordered_map<const void*, RDGBufferNodeRef> boundPhysicalBuffers;
     graph->ForEachBufferNode([&](RDGBufferNodeRef buffer) {
+        if (const void* physicalKey = binding_phase_.get_buffer(buffer).get())
+            if (auto [it, inserted] = boundPhysicalBuffers.emplace(physicalKey, buffer); !inserted)
+                ENGINE_LOG_WARN("Two RDG buffer nodes bind the same physical buffer: '{}' and '{}', please merge them into one node!",
+                    it->second->Name().c_str(), buffer->Name().c_str());
+
         BufferStateTracker tracker;
         tracker.last_pass = nullptr;
-        tracker.state = buffer->initState;
+        tracker.buffer_size = static_cast<uint32_t>(buffer->get_size());
+        assert(tracker.buffer_size > 0);
+        // 帧首种子：单段initState（import=Import声明/池化=池条目终态），频率ALL保守（跨帧使用未知=S6）
+        tracker.ranges.assign(1, BufferRangeState{ 0, tracker.buffer_size, buffer->initState, SHADER_FREQUENCY_ALL });
 
         if (buffer->IsImported())
         {
@@ -233,6 +327,20 @@ void BarrierGenerationPhase::on_execute(RDGDependencyGraphRef graph, PerFrameCom
             {
                 tracker.sync_queue = rec->owner_queue;
                 tracker.sync_signals = rec->signals;
+                // 布局动态记载（buffer半边，与纹理final_states同规）：registry区间终态=种子权威，
+                // Import声明退役为首见兜底。覆盖校验（0铺到末尾/连续/不越界）不过→退回initState单段
+                //（防御，正常不可达——写入端即本phase，恒合法）
+                const auto& final = rec->buffer_final_ranges;
+                bool valid = !final.empty() && final.front().from == 0 && final.back().to == tracker.buffer_size;
+                for (size_t i = 1; valid && i < final.size(); i++)
+                    if (final[i].from != final[i - 1].to || final[i].to > tracker.buffer_size) valid = false;
+                if (valid)
+                {
+                    tracker.ranges.clear();
+                    tracker.ranges.reserve(final.size());
+                    for (const auto& r : final)
+                        tracker.ranges.push_back(BufferRangeState{ r.from, r.to, r.state, SHADER_FREQUENCY_ALL });
+                }
             }
         }
         buffer_trackers_[buffer] = std::move(tracker);
@@ -295,8 +403,10 @@ uint32_t BarrierGenerationPhase::get_final_texture_family(RDGTextureNodeRef text
 
 RHIResourceState BarrierGenerationPhase::get_final_buffer_state(RDGBufferNodeRef buffer) const
 {
+    // 与纹理get_final_texture_state同约定：取首段（池化归还单态语义；混合区间的池化精度
+    // 损失与纹理front()同款接受——imported走registry区间记载不受此限）
     if (auto found = buffer_trackers_.find(buffer); found != buffer_trackers_.end())
-        return found->second.state;
+        return found->second.ranges.empty() ? RESOURCE_STATE_UNDEFINED : found->second.ranges.front().state;
     return RESOURCE_STATE_UNDEFINED;
 }
 
@@ -553,22 +663,22 @@ void BarrierGenerationPhase::process_access(RDGPassNodeRef pass, const ResourceA
 
         BufferStateTracker& tracker = found->second;
 
-        const RHIResourceState before = tracker.state;
         const uint32_t source_queue = tracker.last_pass != nullptr
             ? queue_schedule_.get_pass_queue_index(tracker.last_pass) : target_queue;
-        const bool cross_queue = tracker.last_pass != nullptr && source_queue != target_queue;
 
         // buffer不做队列族所有权转移（族恒IGNORED）：跨队列执行/内存同步由timeline信号量覆盖，
         // 仅状态变化时需要转移屏障；写后写（WAW）同态额外需要可见性屏障——UAV→UAV（帧内写后读）
-        // 与AS→AS（跨帧imported：TLAS storage每帧build，sync validation实证帧间WAW缺口）
-        const bool stateChange = before != access.resource_state;
-        const bool wawSameState =
-            (before == RESOURCE_STATE_UNORDERED_ACCESS || before == RESOURCE_STATE_ACCELERATION_STRUCTURE) &&
-            before == access.resource_state;
-        const bool need = stateChange || wawSameState;
-
-        if (need)
+        // 与AS→AS（跨帧imported：TLAS storage每帧build，registry区间终态回灌后帧首即见AS终态，
+        // 帧间WAW可见性屏障闭合——sync validation实证的缺口）。逐段判定：混合区间不再被
+        // 单态量掩盖（半UAV半SRV各按真实before发射）
+        for (const BufferSubrangeGroup& group : compute_buffer_subrange_groups(tracker, access))
         {
+            const bool stateChange = group.state != access.resource_state;
+            const bool wawSameState =
+                (group.state == RESOURCE_STATE_UNORDERED_ACCESS || group.state == RESOURCE_STATE_ACCELERATION_STRUCTURE) &&
+                group.state == access.resource_state;
+            if (!(stateChange || wawSameState)) continue;
+
             // 族恒IGNORED/after_pass=false/type=Transition均走默认值（聚合初始化省略）
             emit_barrier(result_.pass_sync_nodes[pass], RDGBarrier{
                 .resource = buffer,
@@ -576,19 +686,17 @@ void BarrierGenerationPhase::process_access(RDGPassNodeRef pass, const ResourceA
                 .target_pass = pass,
                 .source_queue = source_queue,
                 .target_queue = target_queue,
-                .before_state = before,
+                .before_state = group.state,
                 .after_state = access.resource_state,
-                .src_frequency = tracker.state_frequency,
+                .src_frequency = group.frequency,
                 .dst_frequency = access.frequency,
-                .buffer_offset = static_cast<uint32_t>(access.buffer_from),
-                .buffer_size = static_cast<uint32_t>(access.buffer_to - access.buffer_from),
+                .buffer_offset = group.from,
+                .buffer_size = group.to - group.from,
             });
         }
 
-        tracker.state = access.resource_state;
-        tracker.state_frequency = tracker.last_pass == pass
-            ? (tracker.state_frequency | access.frequency)   // 同pass多access取并集（与纹理账本同规则）
-            : access.frequency;
+        // 区间雕刻+频率账本：同pass多access取并集/跨pass覆盖（与纹理逐子资源赋值同规则）
+        carve_buffer_range(tracker, access, access.resource_state, access.frequency, tracker.last_pass == pass);
         tracker.last_pass = pass;
     }
 }
@@ -758,8 +866,17 @@ RDGSyncNode BarrierGenerationPhase::build_sync_node(RDGPassNodeRef pass, const P
             // (syncval 25条WRITE_AFTER_WRITE实锤:PointShadow Filter的COLOR→UAV转移 vs q0渲染)。
             // 逐组贡献(state,frequency)（发射重构升级:旧取首子资源单值,混合范围漏组;
             // fold内同state自动OR合并——推导对frequency线性,合并精确）
-            if (tracker.owner_family != RHI_QUEUE_FAMILY_IGNORED && tracker.owner_family != target_family &&
-                static_cast<RDGTextureNodeRef>(access.resource)->info.sharingMode != RESOURCE_SHARING_TYPE_CONCURRENT)
+            // 同族跨队列同样需要——种子态（如CopyPass的TRANSFER_SRC读）的转移/布局转换写
+            //   落在src侧stage scope（TRANSFER），消费侧shader stage的门控罩不住它
+            //   (syncval每帧2条W-A-R实锤:G-Buffer Copy Normal的COPY读 vs 下一帧G-Buffer布局转换——
+            //   同族跨队列形态，原cross-FAMILY门控恒假漏网=启动闪动案根因)
+            const bool cross_family = tracker.owner_family != RHI_QUEUE_FAMILY_IGNORED && tracker.owner_family != target_family &&
+                static_cast<RDGTextureNodeRef>(access.resource)->info.sharingMode != RESOURCE_SHARING_TYPE_CONCURRENT;
+            // 
+            const bool cross_queue_same_family = tracker.sync_queue != UINT32_MAX && tracker.sync_queue != target_queue;
+            // G-Buffer写access的种子/触发三元组——毕删
+
+            if (cross_family || cross_queue_same_family)
             {
                 for (const TextureSubrangeGroup& group : compute_texture_subrange_groups(tracker, access))
                     fold_record(tracker.sync_signals, tracker.owner_family, group.state, group.frequency);
@@ -847,6 +964,11 @@ void BarrierGenerationPhase::write_back_sync_records(RDGDependencyGraphRef graph
         RDGCrossFrameRegistry::ResourceSyncRecord record;
         record.owner_queue = tracker.sync_queue;
         record.signals = tracker.sync_signals;
+        // 布局动态记载（buffer半边）：区间终态入registry（丢频率——种子ALL保守，与纹理同规）。
+        // 不回灌=帧首读不到上帧终态（恒BUILD的TLAS storage帧间AS→AS WAW缺口病根）
+        record.buffer_final_ranges.reserve(tracker.ranges.size());
+        for (const BufferRangeState& seg : tracker.ranges)
+            record.buffer_final_ranges.push_back({ seg.from, seg.to, seg.state });
         cross_frame_registry_.record_resource_sync(key, std::move(record));
     }
 }

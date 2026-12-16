@@ -19,7 +19,7 @@ void main()
     ivec2 pixel     = ivec2(gl_GlobalInvocationID.xy);
     vec2 uv         = ScreenPixToUV(pixel);
 
-    if(FetchDepth(uv) == 1.0f)
+    if(FetchDepth(uv) > 0.99999f)   // 阈值化=skybox插值舍入ε使==1.0f失效（12-09黑楔案）
     {
         imageStore(SUN_DIRECT_COLOR, pixel, vec4(65504.0f, 0.0f, 0.0f, 0.0f));   // R=lit哨兵/GBA=零直射
         imageStore(SUN_TRANSLUCENCY, pixel, vec4(1.0f, 0.0f, 0.0f, 0.0f));       // 变体刀：sky=lit旗标1
@@ -30,8 +30,7 @@ void main()
                                          texelFetch(G_BUFFER_NORMAL_SPECF, pixel, 0),
                                          texelFetch(G_BUFFER_EMISSION, pixel, 0),
                                          texelFetch(G_BUFFER_GEOMETRIC_NORMAL_AO, pixel, 0),
-                                         texelFetch(G_BUFFER_SPECULAR_F0_ROUGHNESS, pixel, 0),
-                                         texelFetch(G_BUFFER_IOR, pixel, 0).r);
+                                         texelFetch(G_BUFFER_SPECULAR_F0_ROUGHNESS, pixel, 0));
 
     vec4 worldPos   = DepthToWorld(uv);
     vec3 V          = normalize((CAMERA.pos - worldPos).xyz);
@@ -65,7 +64,7 @@ void main()
         vec3 origin = worldPos.xyz + sunDir * GLOBAL_SETTING.rayTracingOffset;
         float tanOfLightAngularRadius = tan(sunAngle);
 
-        // 刀E（11-12）：面积均匀盘抖动替代球面均匀球冠——官方Cosine::GetRay().xy投影到盘=面积均匀
+        // 面积均匀盘抖动替代球面均匀球冠——官方Cosine::GetRay().xy投影到盘=面积均匀
         // (z=√(1-u₁)→r²=u₁均匀，与UniformSampleDisk同分布)；球冠采样投影到盘是边缘密，密度谱相反。
         // 太阳切平面基上组方向+normalize收尾(|dir|=1，t=欧氏距离与penumbra公式自洽，旧形态|dir|≈1+O(θ²))。
         vec3 up        = abs(sunDir.z) < 0.999f ? vec3(0.0f, 0.0f, 1.0f) : vec3(1.0f, 0.0f, 0.0f);
@@ -78,8 +77,8 @@ void main()
             vec3 dir  = normalize(sunBasisX * (disk.x * tanOfLightAngularRadius)
                                 + sunBasisY * (disk.y * tanOfLightAngularRadius) + sunDir);
 
-            uint objectID; uint triangleID; vec3 barycentrics; float t; vec3 rayDir;
-            if(RayQueryCore(origin, origin + dir * MAX_RAY_TRACING_DISTANCE, 0, INSTANCE_MASK_SHADOW_CASTER, objectID, triangleID, barycentrics, t, rayDir))
+            uint primitiveInstanceID; uint triangleID; uint recordOffset; uint geometryID; uint clusterID; vec3 barycentrics; float t; vec3 rayDir;
+            if(RayQueryCore(origin, origin + dir * MAX_RAY_TRACING_DISTANCE, 0, INSTANCE_MASK_SHADOW_CASTER, primitiveInstanceID, triangleID, recordOffset, geometryID, clusterID, barycentrics, t, rayDir))
             {
                 penumbraVal = min(penumbraVal, min(t * tanOfLightAngularRadius * 0.5f, 32768.0f));   // 半影半径=dist×tan/2
             }
@@ -93,7 +92,7 @@ void main()
         return;
     }
 
-    // 变体刀（11-12，SIGMA_SHADOW_TRANSLUCENCY迁移）：x=lit旗标=官方PackTranslucency同构
+    // 变体刀：x=lit旗标=官方PackTranslucency同构
     // （hitDist≥65504→1；背光/命中→0——penumbraVal三分类恰好承载同一判据：
     //   65504=lit→1 / 0=背光硬影类→0 / (0,32768]=半影命中→0）；yzw=透射色，opaque场景恒0
     imageStore(SUN_TRANSLUCENCY, pixel, vec4(penumbraVal >= 65504.0f ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f));

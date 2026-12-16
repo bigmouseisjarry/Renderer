@@ -2,14 +2,15 @@
 
 #include "Core/Math/BoundingBox.h"
 #include "Core/Math/Math.h"
+#include "Function/Global/Definations.h"
 #include "Core/Mesh/Mesh.h"
+#include "Core/Mesh/VirtualMesh/NaniteHierarchy.h"
+#include "Core/Mesh/VirtualMesh/NanitePage.h"
 #include "Core/Mesh/VirtualMesh/VirtualMesh.h"
-#include "Core/Serialize/Serializable.h"
 #include "Core/Util/IndexAlloctor.h"
 #include "Function/Render/RenderResource/Buffer.h"
 #include "Function/Render/RenderResource/Texture.h"
 #include "Material.h"
-#include "Resource/Asset/Asset.h"
 
 #include <assimp/Importer.hpp>
 #include <assimp/scene.h>
@@ -22,30 +23,6 @@
 #include <unordered_map>
 #include <vector>
 
-struct CachedSubmeshData
-{
-    std::vector<MeshClusterRef> clusters;                     
-    std::shared_ptr<VirtualMesh> virtualMesh;    
-
-private:
-    BeginSerailize()
-    SerailizeEntry(clusters)
-    SerailizeEntry(virtualMesh)
-    EndSerailize
-};
-
-class ModelCache : public Asset
-{
-public:
-    std::vector<CachedSubmeshData> submeshes;
-
-private:
-    BeginSerailize()
-    SerailizeBaseClass(Asset)
-    SerailizeEntry(submeshes)
-    EndSerailize              
-};
-
 struct ModelProcessSetting
 {
     bool smoothNormal = false;                  // 生成平滑法线
@@ -53,57 +30,38 @@ struct ModelProcessSetting
     bool loadMaterials = false;                 // 读取文件中的材质并生成材质资源
     bool tangentSpace = false;                  // 生成切线
     bool generateBVH = false;                   // 生成BVH
-    bool generateCluster = false;               // 生成Cluster
-    bool generateVirtualMesh = false;           // 生成虚拟几何体
-    bool cacheCluster = false;                  // 对于虚拟几何体和Cluster做缓存，只需要生成一次
+    bool generateNanite = false;                // 生成虚拟几何体（v2generateCluster/generateVirtualMesh二合一，
+                                                // "只产出cluster"中间档死亡——摊平=万能前端，开启即完整多LOD管线）
     bool forcePngTexture = false;               // 强制纹理使用.png后缀（目前不支持部分纹理格式，自己手动处理生成png文件）
-
-private:
-    BeginSerailize()
-    SerailizeEntry(smoothNormal)
-    SerailizeEntry(flipUV)
-    SerailizeEntry(loadMaterials)
-    SerailizeEntry(tangentSpace)
-    SerailizeEntry(generateBVH)
-    SerailizeEntry(generateCluster)
-    SerailizeEntry(generateVirtualMesh)
-    SerailizeEntry(cacheCluster)
-    SerailizeEntry(forcePngTexture)
-    EndSerailize
-
 };
 
 struct SubmeshData
 {
     Mat4 transform = Mat4::Identity();                          // 模型载入时还有一个矩阵 从树的局部坐标变换到local坐标系，类似骨骼
-    Vec3 scale;                                                 // 对应的缩放向量
+    // 摊平烘焙变换后husk恒Identity、唯一读者（MRC localScale组装）随localScale字段同批退役
 
-    std::shared_ptr<Mesh> mesh;                                 // CPU端的mesh和cluster信息
-    std::vector<MeshClusterRef> clusters;                       // 仅生成cluster时的信息
-    std::shared_ptr<VirtualMesh> virtualMesh;                   // 生成cluster + cluster group时的信息
+    std::shared_ptr<Mesh> mesh;                                 // CPU端的mesh（摊平拼接源/case A OBJECTS sphere与box）
 
-    VertexBufferRef vertexBuffer;                               // GPU端的顶点和索引缓冲，既可能存储单个submesh的全部顶点和索引，也可能存储其全部cluster合并后的数据
-    IndexBufferRef indexBuffer;
-
-    // 表示该 submesh 的 cluster / cluster group 在 GPU 全局缓冲 MESH_CLUSTERS[] / MESH_CLUSTER_GROUPS[] 中的连续范围
-    // e.g meshClusterID = {128, 64} 表示该 submesh 的 64 个 cluster 存储在全局缓冲的 128~191 号槽位
-    IndexRange meshClusterID = { 0, 0 };            
-    IndexRange meshClusterGroupID = { 0, 0 };       
-
-    RHIBottomLevelAccelerationStructureRef blas;
+    // sourceMaterialIndex（Flatten分组键=
+    //   materials[i]指针直取，ID=下标即身份）/virtualMesh（husk化后恒null）/vertexBuffer与indexBuffer
+    //  （per-submesh对随2a-step0退役，唯一引用=休眠surface cache死块已同步删）/meshClusterID（分配点随
+    //   generateCluster退役，begin恒0死账）/blas
 };
 
-class Model : public Asset, public AssetBinder
+// 材质段（v2摊平）：模型合并IB上的一个三角形连续区间，同段同材质（UE FStaticMeshSection语义：索引区间，非物理拆分）
+struct SectionData
+{
+    uint32_t firstIndex = 0;        // 模型合并IB内的起始索引（单位=索引，即 firstTriangle*3）
+    uint32_t triangleCount = 0;     // 真实三角形数（case A无幽灵三角形）
+    uint32_t materialID = 0;        // GPU材质池下标（Material::GetMaterialID()），命令firstInstance直接装载
+    uint32_t firstSubmesh = 0;      // 本段代表submesh下标（组件按submesh给材质时的映射键）
+};
+
+class Model
 {
 public:
     Model(std::string path, ModelProcessSetting processSetting);
     ~Model();
-
-    virtual std::string GetAssetTypeName() override 		    { return "Model Asset"; }
-    virtual AssetType GetAssetType() override                   { return ASSET_TYPE_MODEL; }
-
-    virtual void OnLoadAsset() override;
-    virtual void OnSaveAsset() override;
 
     // inline std::string GetPath()                                { return path; }
     // inline ModelProcessSetting GetProcessSetting()              { return processSetting; }
@@ -111,24 +69,75 @@ public:
     // void SetPath(std::string path)                              { this->path = path; }
     // void SetProcessSetting(ModelProcessSetting processSetting)  { this->processSetting = processSetting; }
 
-    inline uint32_t GetSubmeshCount()                           { return submeshes.size(); }
-    VertexBufferRef GetVertexBuffer(uint32_t subMeshIndex)      { return submeshes[subMeshIndex].vertexBuffer; }
-    IndexBufferRef GetIndexBuffer(uint32_t subMeshIndex)        { return submeshes[subMeshIndex].indexBuffer; }
-    MaterialRef GetMaterial(uint32_t subMeshIndex)              { return materials[subMeshIndex]; }
+    // ---- 摊平资产----
+    inline uint32_t GetSectionCount()                           { return sections.size(); }
+    inline bool IsNanite() const                                { return processSetting.generateNanite; }   // v2消费门判别（摊平分支 vs cluster分支）
+    const SectionData& Section(uint32_t sectionIndex)           { return sections[sectionIndex]; }
+    MaterialRef GetSectionMaterial(uint32_t sectionIndex)       { return sectionIndex < sectionMaterials.size() ? sectionMaterials[sectionIndex] : nullptr; }
+    VertexBufferRef GetVertexBuffer()                           { return vertexBuffer; }   // per-Model合并buffer对
+    IndexBufferRef GetIndexBuffer()                             { return indexBuffer; }
+    RHIBottomLevelAccelerationStructureRef GetBLAS()            { return blas; }            // per-Model BLAS（每Section一geometry）
+    RHIClusterAccelerationStructurePoolRef GetClasp() const     { return clasp; }           // 刀B：clasp（非nanite恒null）
 
-    const SubmeshData& Submesh(uint32_t subMeshIndex)           { return submeshes[subMeshIndex]; }
+    // ---- 刀C：cblas目的地盒（manager注册期填写，MRC只读——收集路径零manager调用，与case A分支同构）----
+    RHIClusterBottomLevelStructureRef GetClusterBottomLevel(uint32_t slot) const    { return cblas[slot]; }
+    uint32_t GetClusterWritebackRow() const                     { return clusterWritebackRow; }
+    void DepositClusterBottomLevel(uint32_t slot, RHIClusterBottomLevelStructureRef cbls)   { cblas[slot] = cbls; }
+    void DepositClusterWritebackRow(uint32_t row)               { clusterWritebackRow = row; }   // 注册期最后调用=TSO序提交标志
+    const Mesh& FlattenedMesh()                                 { return *flattenedMesh; }  // 模型级bounds/通道数据（OBJECTS填表用；成员已MeshRef化=解引用）
+
+    // ---- Nanite资产访问器（2d诊断/回查钥匙）----
+    inline uint32_t GetNanitePageCount()                        { return (uint32_t)nanitePages.size(); }
+    const NanitePage& GetNanitePage(uint32_t i)                 { return nanitePages[i]; }   // CLAS构建读页CPU体（地址行/段基址换算BDA偏移）
+    std::shared_ptr<VirtualMesh> GetNaniteVirtualMesh()         { return naniteVirtualMesh; }       // 仅加载期非空（BuildNaniteFromSections尾释放），运行时恒nullptr
 
 protected:
     bool LoadFromFile(std::string path);
     void ProcessNode(aiNode* node, const aiScene* scene, std::vector<aiMesh*>& processMeshes, aiMatrix4x4 mat);
     void ProcessMesh(aiMesh* mesh, const aiScene* scene, int index);
-    Mat4 ProcessTransform(aiMatrix4x4 mat);  
+    Mat4 ProcessTransform(aiMatrix4x4 mat);
     void ExtractBoneWeights(Mesh* submesh, aiMesh* mesh, const aiScene* scene);
     std::shared_ptr<Texture> LoadMaterialTexture(aiMaterial* mat, aiTextureType type);
+    void Flatten();                                             // 摊平：节点变换烘焙→按材质合并→焊接→mikktspace重算→bounds
+    void BuildNaniteFromSections();                             // v2摊平产物按Section重建submesh+逐Section虚拟网格（万能前端的Nanite半边）
+    void BuildCaseAGPUResources();                              // case A GPU资源（buffer对+BLAS）——LoadFromFile尾部调用
+    void BuildClusterAccelerationStructurePool();               // 刀B RT资源化：clasp自建（页数据装配descs+u32索引物化+NV批量build一体构造）——BuildNaniteFromSections内原BuildNaniteCLAS调用点调用
 
     std::vector<SubmeshData> submeshes;
-    std::vector<MaterialRef> materials;
-    std::shared_ptr<ModelCache> cache;
+    std::vector<MaterialRef> materials;                         // 载入期per-submesh材质（Flatten分组键输入；Flatten尾clear——Section域权威=sectionMaterials/组件材质表）
+
+    // ---- 摊平资产----
+    std::vector<SectionData> sections;                          // Section表（材质段区间）
+    std::vector<MaterialRef> sectionMaterials;                  // 每Section材质资产（管线状态用；与sections同下标）
+    MeshRef flattenedMesh;                                      // CPU侧摊平结果（烘焙/焊接/切线重算后的最终形态；MeshRef化=Build直传省wholeMesh全量拷贝+weld中转dance退役）
+    std::vector<uint32_t> flattenedTriangleSections;            // v2逐三角Section账本（焊接后与index对齐，index/3条；步2整模型直切的簇标签源）；generateNanite才建+Build后释放
+    VertexBufferRef vertexBuffer;                               // per-Model合并buffer对
+    IndexBufferRef indexBuffer;
+
+    RHIBottomLevelAccelerationStructureRef blas;                // per-Model BLAS（每Section一geometry窗口，共享受buffer对）
+    // ---- RT资源（刀B资源化）：nanite侧clasp自建资产（与case A的blas成员对位）----
+    RHIClusterAccelerationStructurePoolRef clasp;               // 逐簇CLAS集合池（一次NV批量build产物；页CPU体释放前建）
+    RHIClusterBottomLevelStructureRef cblas[FRAMES_IN_FLIGHT];  // 刀C目的地：薄顶盖（每帧IMPLICIT重建；槽语义归manager——
+                                                                //   本类只持"每槽一份"的存档位）
+    uint32_t clusterWritebackRow = 0xFFFFFFFF;                  // manager回写表行（=注册表下标；patch旁表键；0xFFFFFFFF=未注册）
+
+    // ---- Nanite页资产----
+    // 全模型簇粗→细线性序贪心装箱（混层住页）；GPU上传体在RenderNaniteManager（全局页号）
+    std::shared_ptr<VirtualMesh> naniteVirtualMesh;             // v2整模型单类直切（UE原形——Section只作材质域不再是切割边界）
+    struct NaniteClusterPageRef
+    {
+        uint32_t clusterIndex = 0;                  // naniteVirtualMesh->clusters下标（步2起模型级）
+        NaniteClusterPageAssignment where = {};     // 页落位{pageIndex, clusterInPage}
+    };
+    std::vector<NanitePage> nanitePages;                        // CPU页体（上传后GPU为权威；全部读者在BuildNaniteFromSections内，尾部整表释放）
+    std::vector<NaniteClusterPageRef> naniteClusterRefs;        // 模型全局簇→页落位（构建序=粗→细）
+    NaniteHierarchyBuildResult naniteHierarchy;                 // 层级树（2c：nodes/attached/roots；GPU体在manager）
+
+public:
+    const NaniteClusterPageRef& GetNaniteClusterRef(uint32_t i) { return naniteClusterRefs[i]; }    // 2d诊断/回查钥匙
+    uint32_t GetNaniteClusterRefCount()                        { return (uint32_t)naniteClusterRefs.size(); }
+
+protected:
 
     std::string path;
     ModelProcessSetting processSetting;
@@ -142,15 +151,6 @@ protected:
 
 private:
     Model() = default;
-    
-    BeginSerailize()
-    SerailizeBaseClass(Asset)
-    SerailizeBaseClass(AssetBinder)
-    SerailizeEntry(path)
-    SerailizeEntry(processSetting)
-    EndSerailize
-
-    EnableAssetEditourUI()
 };
 using ModelRef = std::shared_ptr<Model> ;
 

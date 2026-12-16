@@ -1,6 +1,5 @@
 #pragma once
 
-#include "Core/Serialize/Serializable.h"
 #include <cstdint>
 #include <list>
 
@@ -8,12 +7,6 @@ typedef struct IndexRange
 {
     uint32_t begin = 0;
     uint32_t size = 0;
-
-private:
-    BeginSerailize()
-    SerailizeEntry(begin)
-    SerailizeEntry(size)
-    EndSerailize
 } IndexRange;
 
 // 工具类，用于分配映射关系，0为无效值
@@ -33,13 +26,6 @@ public:
 private:
     uint32_t maxIndex;
     uint32_t nextIndex;
-     
-    std::list<IndexRange> unusedIndex;
 
-private:
-    BeginSerailize()
-    SerailizeEntry(maxIndex)
-    SerailizeEntry(nextIndex)
-    SerailizeEntry(unusedIndex)
-    EndSerailize
+    std::list<IndexRange> unusedIndex;
 };

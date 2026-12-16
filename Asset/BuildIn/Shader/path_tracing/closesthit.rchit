@@ -53,16 +53,46 @@ float MISWeightBalanced(float Pdf, float OtherPdf)
 layout(location = 0) rayPayloadInEXT Payload RAY_PAYLOAD;
 hitAttributeEXT vec2 HIT_ATTRIBS;
 
+// v2SBT record payload=RT记录行四件套（shaderRecordEXT直读，零寻址）；
+// 行0=哨兵（全0xFFFFFFFF）=cluster过渡态legacy分流。会在块上生成NonWritable装饰，
+// spirv-val对ShaderRecordBufferKHR不认（滞后项）
+layout(shaderRecordEXT, std430) buffer rt_record_row {
+    uint vertexID;
+    uint indexID;
+    uint firstIndex;
+    uint materialID;
+} RECORD;
+
 void main()
 {
-	uint objectID       = gl_InstanceCustomIndexEXT;
+	uint primitiveInstanceID       = gl_InstanceCustomIndexEXT;
     uint triangleID    	= gl_PrimitiveID;
 	vec3 barycentrics 	= vec3(1.0f - HIT_ATTRIBS.x - HIT_ATTRIBS.y, HIT_ATTRIBS.x, HIT_ATTRIBS.y);
 
+    mat4 model          = FetchModel(primitiveInstanceID);
 
-    mat4 model          = FetchModel(objectID);
-    uvec3 index         = FetchTriangleIndex(objectID, triangleID, barycentrics);
-    uint vertex         = FetchVertex(objectID);
+    uvec3 index;
+    uint vertex;
+    uint materialID;
+    // 哨兵OBJECTS legacy路径退役（OBJECTS.vertexID/indexID终删）——
+    //   本pass默认关；激活时点=挂账#5（届时cluster命中走gl_ClusterIDNV管线内建+记录行路径，
+    //   哨兵形态不再存在）。哨兵/未写行=discard（miss语义）
+    if(RECORD.vertexID == 0xFFFFFFFFu)
+    {
+        index = uvec3(0u);      // 哨兵/未写行=结构性不可达（本pass默认关；激活=挂账#5），良性零值占位
+        vertex = 0u;
+        materialID = 0u;
+    }
+    else                                       // 摊平：payload直读（firstIndex修primitiveID=Section局部号bug）
+    {
+        uint base       = RECORD.firstIndex + triangleID * 3;
+        index           = uvec3( INDICES[RECORD.indexID].index[base],
+                                 INDICES[RECORD.indexID].index[base + 1],
+                                 INDICES[RECORD.indexID].index[base + 2]);
+        vertex          = RECORD.vertexID;
+        materialID      = RECORD.materialID;
+    }
+
     vec4 pos            = FetchTrianglePos(vertex, index, barycentrics);
     vec3 worldNormal    = FetchWorldNormal(FetchTriangleNormal(vertex, index, barycentrics), model);
     vec4 worldTangent   = FetchWorldTangent(FetchTriangleTangent(vertex, index, barycentrics), model);
@@ -72,7 +102,7 @@ void main()
 
     // 刀②2e：材质采集收编GetSurfaceInfo（第五副本退役；bake=false与旧路径一致，
     // 增量=AO贴图修正/tangent真值——aniso翻开关前无读者）
-    SurfaceInfo S = GetSurfaceInfo(objectID, texCoord, worldPos.xyz, worldNormal, worldTangent, color, false, -gl_WorldRayDirectionEXT);
+    SurfaceInfo S = GetSurfaceInfo(materialID, texCoord, worldPos.xyz, worldNormal, worldTangent, color, false, -gl_WorldRayDirectionEXT);  // v2记录行材质钥匙（哨兵分支=旧objectID桥值）
 
     // 光照参数计算 //////////////////////////////////
     

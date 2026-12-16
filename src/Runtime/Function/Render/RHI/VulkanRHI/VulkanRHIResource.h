@@ -4,7 +4,6 @@
 #include "Function/Render/RHI/RHIStructs.h"
 
 #include <volk.h>
-//#include <GLFW/glfw3.h>
 #include <SDL3/SDL.h>
 #include <vma.h>
 #include <cstdint>
@@ -120,6 +119,11 @@ public:
 	virtual void* Map() override final;
 	virtual void UnMap() override final;
 
+	virtual void SetDebugName(const std::string& name) override final;
+
+	// BDA设备地址
+	virtual uint64_t GetAddress() const override final;
+
 	virtual void Destroy() override final;
 	virtual void* RawHandle() override final { return handle; };
 
@@ -139,6 +143,8 @@ public:
 	VulkanRHITexture(const RHITextureInfo& info, VulkanRHIBackend& backend, VkImage image = VK_NULL_HANDLE);
 
 	const VkImage& GetHandle() { return handle; }
+
+	virtual void SetDebugName(const std::string& name) override final;
 
 	virtual void Destroy() override final;
 	virtual void* RawHandle() override final { return handle; };
@@ -227,10 +233,10 @@ public:
 	VulkanRHITopLevelAccelerationStructure(const RHITopLevelAccelerationStructureInfo& info, VulkanRHIBackend& backend);
 
 	const VkAccelerationStructureKHR& GetHandle() 	{ return handle; }
-	VkDeviceAddress GetAddress() 					{ return address; }
+	virtual uint64_t GetAddress() override final 			{ return address; }
 
-	virtual void SetPeer(RHITopLevelAccelerationStructureRef peer) override final;
 	virtual RHIBufferRef GetStorageBuffer() const override final { return accelerationStructureBuffer; }
+	virtual RHIBufferRef GetInstanceBuffer() const override final { return instanceBuffer; }   // GPU patch CS的目标
 
 	virtual void Destroy() override final;
 	virtual void* RawHandle() override final { return handle; };
@@ -241,11 +247,6 @@ private:
 	RHIBufferRef accelerationStructureBuffer;	// 加速结构占用的内存
 	RHIBufferRef instanceBuffer;				// 实例信息内存
 	RHIBufferRef scratchBuffer;					// 构建临时内存
-
-	// 帧槽乒乓状态机（mode推导在VulkanRHICommandContext::BuildTopLevelAccelerationStructure）
-	VulkanRHITopLevelAccelerationStructure* peer = nullptr;	// 另一帧槽（持有方持两槽shared_ptr、生命同步）
-	bool hasContent = false;		// 本槽是否已有可用内容
-	uint32_t lastBuildCount = 0;	// 本槽上次构建的instance数
 };
 
 class VulkanRHIBottomLevelAccelerationStructure : public RHIBottomLevelAccelerationStructure
@@ -254,7 +255,7 @@ public:
 	VulkanRHIBottomLevelAccelerationStructure(const RHIBottomLevelAccelerationStructureInfo& info, VulkanRHIBackend& backend);
 
 	const VkAccelerationStructureKHR& GetHandle() 	{ return handle; }
-	VkDeviceAddress GetAddress() 					{ return address; }
+	virtual VkDeviceAddress GetAddress() override 				{ return address; }
 
 	virtual void Destroy() override final;
 	virtual void* RawHandle() override final { return handle; };
@@ -263,6 +264,41 @@ private:
 	VkAccelerationStructureKHR handle;
 	VkDeviceAddress address;
 	RHIBufferRef accelerationStructureBuffer;	// 加速结构占用的内存
+};
+
+// clasp
+class VulkanRHIClusterAccelerationStructurePool : public RHIClusterAccelerationStructurePool
+{
+public:
+	VulkanRHIClusterAccelerationStructurePool(const RHIClusterAccelerationStructureInfoNV& info, VulkanRHIBackend& backend);
+
+	virtual uint64_t GetClusterAddress(uint32_t i) const override final { return clusterAddresses[i]; }
+	virtual uint32_t GetClusterCount() const override final { return (uint32_t)clusterAddresses.size(); }
+	virtual RHIBufferRef GetPoolBuffer() const override final { return poolBuffer; }
+
+private:
+	RHIBufferRef poolBuffer;			// 池宿主（AS内存；EXPLICIT固定stride）
+	RHIBufferRef indexSourceBuffer;		// u32索引暂存保活镜像（build直引，消费后自持——保守保活原状）
+	RHIBufferRef geometryFlagsBuffer;	// per-tri packed flags（build输入，同上保活）
+	std::vector<uint64_t> clusterAddresses;
+};
+
+// cblas
+class VulkanRHIClusterBottomLevelStructure : public RHIClusterBottomLevelStructure
+{
+public:
+	VulkanRHIClusterBottomLevelStructure(const RHIClusterBottomLevelStructureInfo& info, VulkanRHIBackend& backend);
+
+	virtual uint64_t GetAddress() override final { return address; }
+	virtual uint64_t GetSize() const override final { return info.size; }
+
+	virtual void Destroy() override final;
+	virtual void* RawHandle() override final { return handle; };
+
+private:
+	VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+	VkDeviceAddress address = 0;
+	RHIBufferRef arenaBuffer;			// 合并池宿主引用（保活——carve所在buffer不得悬空）
 };
 
 //根签名，描述符 ////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -377,6 +413,33 @@ private:
 	VkPipelineLayout pipelineLayout;
 };
 
+// Dgc
+class VulkanRHIDgcExecution : public RHIDgcExecution
+{
+public:
+	VulkanRHIDgcExecution(const RHIDgcExecutionInfo& info, VulkanRHIBackend& backend);
+
+	virtual void UpdatePipeline(uint32_t pipelineIndex, RHIGraphicsPipelineRef pipeline) override final;
+
+	virtual RHIGraphicsPipelineRef GetInitialPipeline() const override final { return info.initialPipeline; }
+	virtual RHIBufferRef GetPreprocessBuffer() const override final { return preprocessBuffer; }
+	virtual uint64_t GetCommandsLayout() const override final { return (uint64_t)commandsLayout; }
+	virtual uint64_t GetExecutionSet() const override final { return (uint64_t)executionSet; }
+	virtual uint32_t GetMaxSequenceCount() const override final { return info.maxSequenceCount; }
+	virtual uint32_t GetMaxDrawCount() const override final { return info.maxDrawCount; }
+	virtual uint32_t GetStreamStride() const override final { return info.streamStride; }
+	virtual uint32_t GetPreprocessSize() const override final { return preprocessSize; }
+
+	virtual void Destroy() override final;
+
+private:
+	VkIndirectCommandsLayoutEXT commandsLayout = VK_NULL_HANDLE;
+	VkIndirectExecutionSetEXT executionSet = VK_NULL_HANDLE;
+	RHIBufferRef preprocessBuffer;
+	uint32_t preprocessSize = 0;
+	uint64_t slotMask = 0;      // write-once注册位图（≤capacity位）
+};
+
 class VulkanRHIRayTracingPipeline : public RHIRayTracingPipeline
 {
 public:
@@ -392,6 +455,10 @@ public:
 
 	void Bind(VkCommandBuffer commandBuffer);
 
+	// v2SBT record payload写入（基类契约，payloadSize=0为no-op）
+	virtual void UpdateHitRecordPayload(const void* data, uint32_t recordCount) override final;
+	virtual uint32_t GetHitRecordCount() const override final { return hitRecordCount; }
+
 	virtual void Destroy() override final;
 	virtual void* RawHandle() override final { return handle; };
 
@@ -402,7 +469,12 @@ private:
     VkStridedDeviceAddressRegionKHR hitRegion{};
     VkStridedDeviceAddressRegionKHR callableRegion{};   //TODO 还未实现
 
-	RHIBufferRef shaderGroupHandleBuffer;	// 用于存储SBT的全部句柄
+	RHIBufferRef shaderGroupHandleBuffer;	// 用于存储SBT的全部句柄+record payload
+
+	uint32_t hitRecordCount = 0;        // v2hit区record铺设数（≥hit组数）
+	uint32_t hitRecordPayloadSize = 0;  // 每record payload字节数（0=纯句柄形态）
+	uint32_t hitRecordStride = 0;       // record步长（payload>0时=roundUp(句柄+payload, handleSize)）
+	uint32_t hitRecordHandleOffset = 0; // record内句柄后的payload起始偏移
 
 	VkPipeline handle;
 	VkPipelineLayout pipelineLayout;

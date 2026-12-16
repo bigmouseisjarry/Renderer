@@ -364,6 +364,14 @@ RDGBufferBuilder& RDGBufferBuilder::Import(RHIBufferRef buffer, RHIResourceState
     return *this;
 }
 
+RDGBufferBuilder& RDGBufferBuilder::AccelerationStructure(RHITopLevelAccelerationStructureRef tlas, RHIResourceState initState, bool firstFrameUndefined)
+{
+    // storage buffer由tlas自取（GetStorageBuffer），依赖锚+初始态
+    // +AS句柄一次声明；消费pass的set2 b108描述符由binding phase读本节点的accelerationStructure
+    buffer->accelerationStructure = tlas;
+    return Import(tlas->GetStorageBuffer(), initState, firstFrameUndefined);
+}
+
 RDGBufferBuilder& RDGBufferBuilder::Size(uint32_t size)
 {
     if(validationMode)
@@ -753,12 +761,39 @@ RDGRenderPassBuilder& RDGRenderPassBuilder::ReadIndirect(RDGBufferHandle buffer)
     return *this;
 }
 
-RDGRenderPassBuilder& RDGRenderPassBuilder::ReadAccelerationStructure(RDGBufferHandle buffer)
+RDGRenderPassBuilder& RDGRenderPassBuilder::ReadAccelerationStructure(uint32_t set, uint32_t binding, RDGBufferHandle buffer)
 {
-    if (buffer.ID() == UINT64_MAX) return *this;    
+    // 描述符AS读边（显式槽位）——AS描述符=依赖边合一，
+    // RequireSet2Entry对账反射(漏声明=编译期FATAL，恒BUILD TDR案的漏边形态在此灭绝)，边照常驱动屏障/跨队列wait，
+    // 描述符由binding phase写节点携带的AS句柄
+    if (buffer.ID() == UINT64_MAX) return *this;    // TLASUpdatePass禁用态：节点缺席=既定降级（读池化陈货），跳过声明
+    RDGBufferNodeRef node = graph->GetBufferNode(buffer.ID());
+    const ShaderResourceEntry& e = *RequireSet2Entry(pass->set2Entries, pass->Name(), set, binding);
+    CheckEdgeFamily("ReadAS", pass->Name(), e, RESOURCE_TYPE_RAY_TRACING);
 
     RDGBufferEdgeRef edge = new RDGBufferEdge();
     edge->state = RESOURCE_STATE_ACCELERATION_STRUCTURE;
+    edge->asShaderRead = true;
+    edge->set = set;
+    edge->binding = binding;
+    edge->index = 0;
+    edge->type = e.type;
+    edge->frequency = e.frequency;
+
+    graph->Link(node, pass, edge);
+
+    return *this;
+}
+
+RDGRenderPassBuilder& RDGRenderPassBuilder::ReadAccelerationStructure(RDGBufferHandle buffer)
+{
+    // 纯屏障AS读边（原NoDescriptor正名——地址间引用（TLAS实例内嵌薄顶盖裸地址）无绑定槽，
+    // AS态屏障照常生成（虚拟边不填槽）
+    if (buffer.ID() == UINT64_MAX) return *this;
+
+    RDGBufferEdgeRef edge = new RDGBufferEdge();
+    edge->state = RESOURCE_STATE_ACCELERATION_STRUCTURE;
+    edge->asShaderRead = true;
     edge->set = NO_DESCRIPTOR_SET;
 
     graph->Link(graph->GetBufferNode(buffer.ID()), pass, edge);
@@ -908,12 +943,36 @@ RDGComputePassBuilder& RDGComputePassBuilder::ReadIndirect(RDGBufferHandle buffe
     return *this;
 }
 
-RDGComputePassBuilder& RDGComputePassBuilder::ReadAccelerationStructure(RDGBufferHandle buffer)
+RDGComputePassBuilder& RDGComputePassBuilder::ReadAccelerationStructure(uint32_t set, uint32_t binding, RDGBufferHandle buffer)
 {
-    if (buffer.ID() == UINT64_MAX) return *this;    
+    // 描述符AS读边（显式槽位）——TLAS迁移set2形态的显式槽位版
+    if (buffer.ID() == UINT64_MAX) return *this;    // TLASUpdatePass禁用态：节点缺席=既定降级（读池化陈货），跳过声明
+    RDGBufferNodeRef node = graph->GetBufferNode(buffer.ID());
+    const ShaderResourceEntry& e = *RequireSet2Entry(pass->set2Entries, pass->Name(), set, binding);
+    CheckEdgeFamily("ReadAS", pass->Name(), e, RESOURCE_TYPE_RAY_TRACING);
 
     RDGBufferEdgeRef edge = new RDGBufferEdge();
     edge->state = RESOURCE_STATE_ACCELERATION_STRUCTURE;
+    edge->asShaderRead = true;
+    edge->set = set;
+    edge->binding = binding;
+    edge->index = 0;
+    edge->type = e.type;
+    edge->frequency = e.frequency;
+
+    graph->Link(node, pass, edge);
+
+    return *this;
+}
+
+RDGComputePassBuilder& RDGComputePassBuilder::ReadAccelerationStructure(RDGBufferHandle buffer)
+{
+    // 纯屏障AS读边（原NoDescriptor正名——AS态屏障照常生成，虚拟边不填槽
+    if (buffer.ID() == UINT64_MAX) return *this;
+
+    RDGBufferEdgeRef edge = new RDGBufferEdge();
+    edge->state = RESOURCE_STATE_ACCELERATION_STRUCTURE;
+    edge->asShaderRead = true;
     edge->set = NO_DESCRIPTOR_SET;
 
     graph->Link(graph->GetBufferNode(buffer.ID()), pass, edge);
@@ -1204,13 +1263,31 @@ RDGRayTracingPassBuilder& RDGRayTracingPassBuilder::Read(RDGBufferHandle buffer)
     return *this;
 }
 
-RDGRayTracingPassBuilder& RDGRayTracingPassBuilder::Write(RDGBufferHandle buffer, RHIResourceState state)
+RDGRayTracingPassBuilder& RDGRayTracingPassBuilder::WriteAccelerationStructure(uint32_t set, uint32_t binding, RDGBufferHandle buffer)
 {
+    // AS写边（描述符形态）——state恒ACCELERATION_STRUCTURE，生产边声明消费侧槽位
     if (buffer.ID() == UINT64_MAX) return *this;
 
     RDGBufferEdgeRef edge = new RDGBufferEdge();
-    edge->state = state;
-    edge->asShaderReadWrite = true;     // 借write记账语义进sync模型；NO_DESCRIPTOR_SET=全线无描述符副作用
+    edge->state = RESOURCE_STATE_ACCELERATION_STRUCTURE;
+    edge->asShaderReadWrite = true;
+    edge->set = set;
+    edge->binding = binding;
+    edge->index = 0;
+
+    graph->Link(pass, graph->GetBufferNode(buffer.ID()), edge);
+
+    return *this;
+}
+
+RDGRayTracingPassBuilder& RDGRayTracingPassBuilder::WriteAccelerationStructure(RDGBufferHandle buffer)
+{
+    // AS写边（纯屏障形态，原单buffer Write正名——NO_DESCRIPTOR_SET=全线无描述符副作用
+    if (buffer.ID() == UINT64_MAX) return *this;
+
+    RDGBufferEdgeRef edge = new RDGBufferEdge();
+    edge->state = RESOURCE_STATE_ACCELERATION_STRUCTURE;
+    edge->asShaderReadWrite = true;
     edge->set = NO_DESCRIPTOR_SET;
 
     graph->Link(pass, graph->GetBufferNode(buffer.ID()), edge);
@@ -1250,12 +1327,36 @@ RDGRayTracingPassBuilder& RDGRayTracingPassBuilder::ReadIndirect(RDGBufferHandle
     return *this;
 }
 
-RDGRayTracingPassBuilder& RDGRayTracingPassBuilder::ReadAccelerationStructure(RDGBufferHandle buffer)
+RDGRayTracingPassBuilder& RDGRayTracingPassBuilder::ReadAccelerationStructure(uint32_t set, uint32_t binding, RDGBufferHandle buffer)
 {
-    if (buffer.ID() == UINT64_MAX) return *this;    
+    // 描述符AS读边（显式槽位）——TLAS迁移set2形态的显式槽位版
+    if (buffer.ID() == UINT64_MAX) return *this;    // TLASUpdatePass禁用态：节点缺席=既定降级（读池化陈货），跳过声明
+    RDGBufferNodeRef node = graph->GetBufferNode(buffer.ID());
+    const ShaderResourceEntry& e = *RequireSet2Entry(pass->set2Entries, pass->Name(), set, binding);
+    CheckEdgeFamily("ReadAS", pass->Name(), e, RESOURCE_TYPE_RAY_TRACING);
 
     RDGBufferEdgeRef edge = new RDGBufferEdge();
     edge->state = RESOURCE_STATE_ACCELERATION_STRUCTURE;
+    edge->asShaderRead = true;
+    edge->set = set;
+    edge->binding = binding;
+    edge->index = 0;
+    edge->type = e.type;
+    edge->frequency = e.frequency;
+
+    graph->Link(node, pass, edge);
+
+    return *this;
+}
+
+RDGRayTracingPassBuilder& RDGRayTracingPassBuilder::ReadAccelerationStructure(RDGBufferHandle buffer)
+{
+    // 纯屏障AS读边（原NoDescriptor正名——AS态屏障照常生成，虚拟边不填槽
+    if (buffer.ID() == UINT64_MAX) return *this;
+
+    RDGBufferEdgeRef edge = new RDGBufferEdge();
+    edge->state = RESOURCE_STATE_ACCELERATION_STRUCTURE;
+    edge->asShaderRead = true;
     edge->set = NO_DESCRIPTOR_SET;
 
     graph->Link(graph->GetBufferNode(buffer.ID()), pass, edge);

@@ -3,7 +3,6 @@
 #include "Component.h"
 #include "Core/Math/BoundingBox.h"
 #include "Core/Math/Math.h"
-#include "Core/Serialize/Serializable.h"
 #include "Function/Global/Definations.h"
 #include "Function/Render/RenderResource/RenderStructs.h"
 #include <cstdint>
@@ -52,17 +51,5 @@ private:
 
     void UpdateLightInfo(uint32_t gpuSlot);    // 上传槽位=帧内密集号（1..cnt），由RenderLightManager分配
 
-private:
-    BeginSerailize()
-    SerailizeBaseClass(Component)
-    SerailizeEntry(far)
-    SerailizeEntry(color)
-    SerailizeEntry(intencity)
-    SerailizeEntry(fogScattering)
-    SerailizeEntry(castShadow)
-    SerailizeEntry(enable)
-    EndSerailize
-
-    EnableComponentEditourUI()
     friend class RenderLightManager;
 };

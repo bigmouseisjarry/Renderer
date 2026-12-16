@@ -5,9 +5,6 @@
 #include "Function/Global/EngineContext.h"
 #include "TryGetComponent.h"
 
-CEREAL_REGISTER_TYPE(PointLightComponent)
-CEREAL_REGISTER_POLYMORPHIC_RELATION(Component, PointLightComponent)
-
 PointLightComponent::~PointLightComponent()
 {
     if(!EngineContext::Destroyed() && pointLightID != 0) EngineContext::RenderResource()->ReleasePointLightID(pointLightID);

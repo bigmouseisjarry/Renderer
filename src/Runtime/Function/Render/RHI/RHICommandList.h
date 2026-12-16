@@ -63,15 +63,6 @@ public:
 
 	void Submit(const RHIQueueSubmitBatch& batch);
 
-	// 模式一（单列表）：等价于构造单元素批次走Submit，队列=本列表归属队列
-	void Execute(RHIFenceRef signalFence = nullptr, RHISemaphoreRef waitSemaphore = nullptr, RHISemaphoreRef signalSemaphore = nullptr);
-
-	// 模式二（同队列多列表一次提交，chunked并行录制汇聚）：执行语义等价于单buffer串接；
-	// 载体=lists.front()，队列取首列表归属队列，并断言全部列表归属队列族一致
-	static void ExecuteBatch(const std::vector<RHICommandListRef>& lists, RHIFenceRef signalFence = nullptr, RHISemaphoreRef waitSemaphore = nullptr, RHISemaphoreRef signalSemaphore = nullptr);
-
-	// 模式三（整帧多队列提交计划）：载体=this，逐批Submit（含空批次），
-	// 每批次一次设备级提交；数组序即提交序（timeline值按此序严格递增）
 	void ExecuteQueueSubmitPlan(const RHIQueueSubmitPlan& plan);
 
     void TextureBarrier(const RHITextureBarrier& barrier);
@@ -86,10 +77,13 @@ public:
 
     void CopyTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource);
 
+    void BlitTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource, FilterType filter = FILTER_TYPE_NEAREST);   // 12-07实验：格式转换拷贝（16F→UNORM present收口钳位，NRD形态验证）
+
     void GenerateMips(RHITextureRef src);
 
-	// TLAS帧内构建/更新的唯一入口：instance写入+乒乓mode推导+构建录制一步完成（录进当前命令流）
 	void BuildTopLevelAccelerationStructure(RHITopLevelAccelerationStructureRef tlas, const std::vector<RHIAccelerationStructureInstanceInfo>& instances);
+
+	void BuildClusterBottomLevelStructuresNV(const RHIClusterBottomLevelBuildInfoNV& buildInfo);
 
 	void PushEvent(const std::string& name, Color3 color = {0.0f, 0.0f, 0.0f});
 
@@ -134,6 +128,8 @@ public:
     void DrawIndexed(uint32_t indexCount, uint32_t instanceCount = 1, uint32_t firstIndex = 0, uint32_t vertexOffset = 0, uint32_t firstInstance = 0);
 
     void DrawIndirect(RHIBufferRef argumentBuffer, uint32_t offset, uint32_t drawCount);
+
+    void ExecuteGeneratedCommandsEXT(const RHIGeneratedCommandsInfoEXT& info);   // ★P0 DGC沙盒
 
     void DrawIndexedIndirect(RHIBufferRef argumentBuffer, uint32_t offset, uint32_t drawCount);
 
@@ -182,6 +178,8 @@ public:
     void CopyBuffer(RHIBufferRef src, uint64_t srcOffset, RHIBufferRef dst, uint64_t dstOffset, uint64_t size);
 
     void CopyTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource);
+
+    void BlitTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource, FilterType filter = FILTER_TYPE_NEAREST);   // 12-07实验
 
     void GenerateMips(RHITextureRef src);
 
@@ -326,6 +324,25 @@ struct RHICommandCopyTexture : public RHICommand
     virtual void Execute(RHICommandContextRef context) override final;
 };
 
+struct RHICommandBlitTexture : public RHICommand
+{
+    RHITextureRef src;
+    TextureSubresourceLayers srcSubresource;
+    RHITextureRef dst;
+    TextureSubresourceLayers dstSubresource;
+    FilterType filter;
+
+    RHICommandBlitTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource, FilterType filter)
+    : src(src)
+    , srcSubresource(srcSubresource)
+    , dst(dst)
+    , dstSubresource(dstSubresource)
+    , filter(filter)
+    {}
+
+    virtual void Execute(RHICommandContextRef context) override final;
+};
+
 struct RHICommandGenerateMips : public RHICommand
 {
     RHITextureRef src;
@@ -345,6 +362,17 @@ struct RHICommandBuildTLAS : public RHICommand
     RHICommandBuildTLAS(RHITopLevelAccelerationStructureRef tlas, const std::vector<RHIAccelerationStructureInstanceInfo>& instances)
     : tlas(tlas)
     , instances(instances)
+    {}
+
+    virtual void Execute(RHICommandContextRef context) override final;
+};
+
+struct RHICommandBuildThinCapsNV : public RHICommand
+{
+    RHIClusterBottomLevelBuildInfoNV buildInfo;    // 按值持有（buffer Ref=强引用，回放安全）
+
+    RHICommandBuildThinCapsNV(const RHIClusterBottomLevelBuildInfoNV& info)
+    : buildInfo(info)
     {}
 
     virtual void Execute(RHICommandContextRef context) override final;
@@ -642,7 +670,18 @@ struct RHICommandDrawIndirect : public RHICommand
     virtual void Execute(RHICommandContextRef context) override final;
 };
 
-struct RHICommandDrawIndexedIndirect : public RHICommand 
+struct RHICommandExecuteGeneratedCommandsEXT : public RHICommand
+{
+    RHIGeneratedCommandsInfoEXT info;
+
+    RHICommandExecuteGeneratedCommandsEXT(const RHIGeneratedCommandsInfoEXT& info)
+    : info(info)
+    {}
+
+    virtual void Execute(RHICommandContextRef context) override final;
+};
+
+struct RHICommandDrawIndexedIndirect : public RHICommand
 {
     RHIBufferRef argumentBuffer;
     uint32_t offset;
@@ -763,6 +802,25 @@ struct RHICommandImmediateCopyTexture : public RHICommandImmediate
     , srcSubresource(srcSubresource)
     , dst(dst)
     , dstSubresource(dstSubresource)
+    {}
+
+    virtual void Execute(RHICommandContextImmediateRef context) override final;
+};
+
+struct RHICommandImmediateBlitTexture : public RHICommandImmediate
+{
+    RHITextureRef src;
+    TextureSubresourceLayers srcSubresource;
+    RHITextureRef dst;
+    TextureSubresourceLayers dstSubresource;
+    FilterType filter;
+
+    RHICommandImmediateBlitTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource, FilterType filter)
+    : src(src)
+    , srcSubresource(srcSubresource)
+    , dst(dst)
+    , dstSubresource(dstSubresource)
+    , filter(filter)
     {}
 
     virtual void Execute(RHICommandContextImmediateRef context) override final;

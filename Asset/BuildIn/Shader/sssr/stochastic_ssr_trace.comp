@@ -155,20 +155,8 @@ vec4 TraceHiz(int startLevel, int maxLevel, int endLevel, int maxLoop, float thi
 // 【做出的产出】命中点辐射lighting+命中位置（喂SSSR_HIT_COLOR/HIT_RESULT）
 // 【现行形态】屏内+深度一致→Stable色彩金字塔按锥mip采样（HRP RTSpec _FilteredColor形态）；
 //             屏外/深度不符→全灯NEE(PBS_FULLY+逐灯阴影)；miss→0（与旧cache路径口径一致）
-// 【未来接管】RTSpecular pass（四GI/次表面pass之一）
-// 【附带职责】card LRU心跳（cache保留设施的淘汰信号——ReSTIRGI摘除后本pass独扛）
-void TouchObjectCards(uint objectID, vec3 worldNormal)
-{
-    if(objectID == 0) return;
-    Object object = OBJECTS.slot[objectID];
-    vec3 localNormal = normalize(mat3(object.invModel) * worldNormal);
-    ivec3 samples = ivec3(
-        localNormal.x > 0 ? 0 : 1,
-        localNormal.y > 0 ? 2 : 3,
-        localNormal.z > 0 ? 4 : 5);
-    for(int i = 0; i < 3; i++)
-        MESH_CARD_READBACKS.slot[object.meshCardID + samples[i]] = int(GLOBAL_SETTING.totalTicks);
-}
+// TouchObjectCards已随SC退役——card LRU心跳机制整体消亡（考古见1daa5b3）
+
 
 vec4 RayTraceHitRadiance( out vec4 lighting, vec3 worldPos, vec3 worldDir, float roughness)
 {
@@ -189,8 +177,8 @@ vec4 RayTraceHitRadiance( out vec4 lighting, vec3 worldPos, vec3 worldDir, float
         return vec4(worldPos + normalize(worldDir) * MAX_RAY_TRACING_DISTANCE, 1.0f);
     }
 
-    // card LRU心跳（cache数据面保留）
-    TouchObjectCards(hit.objectID, hit.surface.gnormal);
+
+    // card LRU心跳已随SC退役
 
     vec2 hitScreenUV = WorldToScreen(vec4(hit.pos, 1.0f));
     bool onscreen = all(greaterThanEqual(hitScreenUV, vec2(0.0f))) && all(lessThanEqual(hitScreenUV, vec2(1.0f)));
@@ -252,7 +240,7 @@ void main() {
 
     if( length(N)   < 0.01f ||                                      // 没法构造反射方向 R
         roughness   > SETTING.maxRoughness ||                       // GGX 瓣太宽
-        depth == 1.0f)                                              // 没有反射起点
+        depth > 0.99999f)                                           // 没有反射起点（阈值化同gi_merge：skybox舍入ε）
     {
 		imageStore(SSSR_HIT_RESULT, ivec2(pixel.xy), vec4(0.0f) );   // .w=0即pdf哨兵（resolve见0弃权）
         imageStore(SSSR_HIT_COLOR, ivec2(pixel.xy), vec4(0.0f) );    // 色也必须清零——守卫像素色从未写过，池化残留(偏红垃圾)曾以pdf=0的1e-3分母巨权污染邻域
@@ -273,7 +261,7 @@ void main() {
     vec3 L              = normalize(2.0 * dot(V, H) * H - V);
 
     // GGX长尾奇异样本拦截：极小a2下VoH→0 → pdf=INF/NaN、方向爆NaN → NaN ray → cubemap固定texel伪影
-    // （全屏统一值白噪+HIT_RESULT(NaN,NaN,NaN,INF)，2026-11-10 RenderDoc实锤）——当守卫处理写哨兵零
+    // （全屏统一值白噪+HIT_RESULT(NaN,NaN,NaN,INF)，20——当守卫处理写哨兵零
     if(!(pdf > 0.0f) || pdf > 1e9f || any(isnan(L)))
     {
         imageStore(SSSR_HIT_RESULT, ivec2(pixel.xy), vec4(0.0f));   // .w=0即pdf哨兵（resolve弃权）

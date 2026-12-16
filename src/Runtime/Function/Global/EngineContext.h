@@ -5,16 +5,17 @@
 #include "Core/Event/EventSystem.h"
 #include "EngineThreadPool.h"
 #include "Function/Framework/World/WorldManager.h"
+
 #include "Function/Render/RenderResource/RenderResourceManager.h"
 #include "Function/Render/RenderSystem/RenderSystem.h"
 #include "Platform/File/FileSystem.h"
 #include "Function/Render/RHI/RHI.h"
-#include "Resource/Asset/AssetManager.h"
 #include "EditorSystem/EditorSystem.h"
 #include "Platform/Input/InputSystem.h"
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <unordered_map>
 
@@ -80,7 +81,6 @@ public:
     static const std::shared_ptr<EngineThreadPool>& ThreadPool()           { return context->threadPool; }
     static const std::shared_ptr<RHIBackend>& RHI()                        { return context->rhiBackend; }
     static const std::shared_ptr<FileSystem>& File()                       { return context->fileSystem; }
-    static const std::shared_ptr<AssetManager>& Asset()                    { return context->assetManager; }
     static const std::shared_ptr<WorldManager>& World()                    { return context->worldManager; }
     static const std::shared_ptr<RenderResourceManager>& RenderResource()  { return context->renderResourceManger; }
     static const std::shared_ptr<RenderSystem>& Render()                   { return context->renderSystem; }
@@ -93,7 +93,6 @@ private:
     std::shared_ptr<EngineThreadPool> threadPool;
     std::shared_ptr<RHIBackend> rhiBackend;
     std::shared_ptr<FileSystem> fileSystem;
-    std::shared_ptr<AssetManager> assetManager;
     std::shared_ptr<WorldManager> worldManager;
     std::shared_ptr<RenderResourceManager> renderResourceManger;
     std::shared_ptr<RenderSystem> renderSystem;

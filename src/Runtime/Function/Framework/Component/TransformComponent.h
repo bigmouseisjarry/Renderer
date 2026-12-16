@@ -41,12 +41,4 @@ private:
     Transform transform;
 
 	void UpdateMatrix();
-
-private:
-    BeginSerailize()
-    SerailizeBaseClass(Component)
-    SerailizeEntry(transform)
-    EndSerailize
-
-	EnableComponentEditourUI()
 };

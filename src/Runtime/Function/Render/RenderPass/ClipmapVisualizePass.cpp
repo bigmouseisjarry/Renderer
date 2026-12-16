@@ -53,12 +53,17 @@ void ClipmapVisualizePass::Init()
         sbtInfo.AddRayGenGroup(rayGenShader.shader);
         sbtInfo.AddHitGroup(closestHitShader.shader, nullptr, nullptr);
         sbtInfo.AddMissGroup(rayMissShader.shader);
+        // v2SBT hit区铺record（容量+payload来自RT域manager），管线创建后注册回manager收payload喂数
+        auto rayTraceManager = EngineContext::Render()->GetRayTraceManager();
+        sbtInfo.hitRecordCount       = rayTraceManager->GetRTRecordCapacity();
+        sbtInfo.hitRecordPayloadSize = sizeof(RTRecordRow);
         RHIShaderBindingTableRef sbt = EngineContext::RHI()->CreateShaderBindingTable(sbtInfo);
 
         RHIRayTracingPipelineInfo pipelineInfo  = {};
         pipelineInfo.rootSignature              = rootSignature;
         pipelineInfo.shaderBindingTable         = sbt;
         rayTracingPipeline   = backend->CreateRayTracingPipeline(pipelineInfo);
+        rayTraceManager->RegisterRayTracingPipeline(rayTracingPipeline);
     }
 }   
 
@@ -123,7 +128,7 @@ void ClipmapVisualizePass::Build(RDGBuilder& builder)
             RDGRayTracingPassHandle pass = builder.CreateRayTracingPass(GetName() + " Ray tracing")
                 .RootSignature(rootSignature)
                 .Shaders({rayGenShader.shader, rayMissShader.shader, closestHitShader.shader})  
-                .ReadAccelerationStructure(builder.GetBuffer("TLAS Storage"))      
+                .ReadAccelerationStructure(2, SET2_BINDING_TLAS, builder.GetBuffer("TLAS Storage"))
                 .ReadWrite(2, SET2_BINDING_CLIPMAP_A, 0, clipmapTex, VIEW_TYPE_3D)
                 .ReadWrite(2, SET2_BINDING_CLIPMAP_B, 0, clipmapBuf)
                 .ReadWrite(2, SET2_BINDING_CLIPMAP_C, 0, outColor)

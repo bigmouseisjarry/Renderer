@@ -24,26 +24,20 @@ static const char* TARGET_DEVICES[] = {
     "AMD"
 };
 
-static const char* INSTANCE_LAYERS[] = {
-    "VK_LAYER_KHRONOS_validation",
-    //"VK_LAYER_RENDERDOC_Capture",  
+static const std::vector<const char*> INSTANCE_LAYERS = {   // 11-25改vector：Nsight抓帧临时撤层后MSVC不吃零长C数组
+    // crash_diagnostic层曾用于刀0取证
+    // 引擎侧已留NV检查点常驻：PushEvent打点+Fence::Wait失败倾倒，见VulkanRHI.cpp/VulkanRHIResource.cpp)
+    "VK_LAYER_KHRONOS_validation",     // 12-14 TDR案取证：临时挂回（GPU-AV前置依赖，案毕还原）
+
+    //"VK_LAYER_RENDERDOC_Capture",
 };
 
 static const std::vector<VkValidationFeatureEnableEXT> ENABLED_VALIDATION_FEATURES = {  // 需要时再启用，对帧数影响大
-    //VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT,   
-#if ENABLE_DEBUG_MODE
-    //VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT,
-//    VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT,
-    // 诊断结论：需要跑sync validation时
-    // 取消下一行注释（或临时加回env门控）——它是多队列同步掩码正确性的最终裁判
-    //VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT // RUN4已毕还原(syncval被ENABLE_DEBUG_MODE=0吞,未生效)
-#endif
-//    VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT,       
-//    VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT,  // 
-//    VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT,  // syncval配方
+    // ★12-15异步竞争验收配方：syncval启用（跨队列WAR/竞态=异步竞争的靶心）+ core默认全开；
+    // TDR案取证残留（GPU_ASSISTED+DISABLE_ALL）案毕还原（本结构非空=不会压settings文件enables）
+    VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT,
 };
-static const std::vector<VkValidationFeatureDisableEXT> DISABLED_VALIDATION_FEATURES = {  // 不关core则GPU-AV internal error自禁
-//VK_VALIDATION_FEATURE_DISABLE_ALL_EXT,  // GPU-AV专用(与GPU_ASSISTED配套)
+static const std::vector<VkValidationFeatureDisableEXT> DISABLED_VALIDATION_FEATURES = {
 };
 
 static const char* INSTANCE_EXTENTIONS[] = {
@@ -56,10 +50,10 @@ static const char* INSTANCE_VALIDATION_EXTENTIONS[] = {
 
 static const char* DEVICE_EXTENTIONS[] = {
     VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-    //VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,      // 已经在vk1.2中改为VkPhysicalDeviceVulkan12Features指示，并入核心
+    //VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
     //VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
     VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME,
-	//VK_KHR_MULTIVIEW_EXTENSION_NAME,                  // 已经在vk1.3中改为VkPhysicalDeviceVulkan13Features指示，并入核心
+	//VK_KHR_MULTIVIEW_EXTENSION_NAME,
 };
 
 static const char* RAY_TRACING_DEVICE_EXTENTIONS[] = {
@@ -82,8 +76,8 @@ static const char* PIPELINE_EXECUTABLE_DEVICE_EXTENTIONS[] = {
     VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME,
 };
 
-static const char* DEVICE_LAYERS[] = {
-    "VK_LAYER_KHRONOS_validation",
+static const std::vector<const char*> DEVICE_LAYERS = {
+    "VK_LAYER_KHRONOS_validation",   // ★Nsight路线已死，
 };
 
 // mesh shader扩展：push constants的stageFlags由SHADER_FREQUENCY_GRAPHICS/ALL生成（含MESH位），
@@ -91,6 +85,20 @@ static const char* DEVICE_LAYERS[] = {
 // 仅启用扩展、不链任何feature（meshShader等默认false）——对现有管线零行为影响
 static const char* MESH_SHADER_DEVICE_EXTENTIONS[] = {
     VK_EXT_MESH_SHADER_EXTENSION_NAME,
+};
+
+// 设备生成命令扩展（enable-if-supported，同mesh shader姿势）。
+// feature（VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT）在CreateLogicalDevice特性链条件挂入；
+// volk 369版已含全部分发表（静态lib无符号，volk运行时解析——A1墙已解）
+static const char* DGC_DEVICE_EXTENTIONS[] = {
+    VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME,
+};
+
+// NV cluster acceleration structure（volk 274无此扩展名宏，字面量直写；
+// 与mesh shader同款enable-if-supported——仅RT开启且设备枚举表含它才启用）。
+// feature（VkPhysicalDeviceClusterAccelerationStructureFeaturesNV）在CreateLogicalDevice特性链条件挂入
+static const char* NV_CLUSTER_ACCELERATION_DEVICE_EXTENTIONS[] = {
+    "VK_NV_cluster_acceleration_structure",
 };
 
 static const float QUEUE_PRIORITIES[] = {   //TODO没做排序
@@ -183,6 +191,45 @@ public:
         return  str;
     }
 
+    // 资源debug命名单一入口（Nsight Memory View身份自报；无调试器attached=无害直通）
+    static void SetDebugObjectName(VkDevice device, VkObjectType type, uint64_t handle, const char* name)
+    {
+        if(name == nullptr || name[0] == '\0') return;
+        VkDebugUtilsObjectNameInfoEXT info = {};
+        info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
+        info.objectType = type;
+        info.objectHandle = handle;
+        info.pObjectName = name;
+        vkSetDebugUtilsObjectNameEXT(device, &info);
+    }
+
+    static const char* MemoryUsageToTag(MemoryUsage usage)
+    {
+        switch(usage)
+        {
+            case MEMORY_USAGE_GPU_ONLY:    return "GpuOnly";
+            case MEMORY_USAGE_CPU_ONLY:    return "CpuOnly";
+            case MEMORY_USAGE_CPU_TO_GPU:  return "CpuToGpu";
+            case MEMORY_USAGE_GPU_TO_CPU:  return "GpuToCpu";
+            default:                       return "Unknown";
+        }
+    }
+
+    static std::string ResourceTypeToTag(ResourceType type)
+    {
+        std::string s;
+        auto add = [&s](const char* t){ if(!s.empty()) s += "|"; s += t; };
+        if(type & RESOURCE_TYPE_RW_BUFFER)        add("RW");
+        if(type & RESOURCE_TYPE_UNIFORM_BUFFER)   add("UB");
+        if(type & RESOURCE_TYPE_VERTEX_BUFFER)    add("VB");
+        if(type & RESOURCE_TYPE_INDEX_BUFFER)     add("IB");
+        if(type & RESOURCE_TYPE_INDIRECT_BUFFER)  add("Ind");
+        if(type & RESOURCE_TYPE_TEXEL_BUFFER)     add("Texel");
+        if(type & RESOURCE_TYPE_RAY_TRACING)      add("RT");
+        if(type & RESOURCE_TYPE_RENDER_TARGET)    add("RTV");
+        return s.empty() ? "Raw" : s;
+    }
+
     static uint64_t GetBufferDeviceAddress(VkBuffer buffer, VkDevice device)
     {
         VkBufferDeviceAddressInfoKHR bufferDeviceAddressInfo = {};
@@ -233,7 +280,11 @@ public:
         instance.mask = info.mask;
         instance.instanceShaderBindingTableRecordOffset = info.shaderBindingTableOffset;
         instance.flags = RHIGeometryInstanceFlagsToVk(info.flags);
-        instance.accelerationStructureReference = ResourceCast(info.blas)->GetAddress();
+        // 引用分流（经典=blas句柄官方地址；nanite=cblas资源GetAddress()=占位官方地址，
+        //   真址由GPU patch CS在TLAS build前覆写[IMPLICIT本质，CPU零真址知识]——占位/patch不对称
+        //   是IMPLICIT固有不随资源化消失）
+        instance.accelerationStructureReference = info.cblas ? info.cblas->GetAddress()
+                                                             : ResourceCast(info.blas)->GetAddress();
 
         return instance;
     }
@@ -244,6 +295,59 @@ public:
         if(flags & RHI_GEOMETRY_OPAQUE)                     vkFlags |= VK_GEOMETRY_OPAQUE_BIT_KHR;
         if(flags & RHI_GEOMETRY_NO_DUPLICATE_ANY_HIT)       vkFlags |= VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
         return vkFlags;
+    }
+
+    // BLAS三角形geometry收录：三表同步收录
+    // （几何/build range/尺寸查询maxPrimitiveCounts）。共享单VB/IB对上每切片一个IB窗口geometry
+    // （UE segment形态），VB/stride/maxVertex全切片共享；空geometrySlices=LOG_FATAL（调用方守卫）
+    static void PushBlasTriangleGeometry(
+        std::vector<VkAccelerationStructureGeometryKHR>& outGeometries,
+        std::vector<VkAccelerationStructureBuildRangeInfoKHR>& outBuildRanges,
+        std::vector<uint32_t>& outMaxPrimitiveCounts,
+        const RHIBottomLevelAccelerationStructureInfo& info,
+        const VkDeviceOrHostAddressConstKHR& vertexBufferAddress,
+        const VkDeviceOrHostAddressConstKHR& indexBufferAddress,
+        uint32_t triangleNum,
+        uint32_t indexOffset)
+    {
+        VkAccelerationStructureGeometryKHR geometry{};
+        geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+        geometry.flags = RHIGeometryFlagsToVk(info.geometryFlags);    // 默认OPAQUE
+        geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+        geometry.geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+        geometry.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+        geometry.geometry.triangles.vertexData = vertexBufferAddress;
+        geometry.geometry.triangles.maxVertex = info.vertexOffset / info.vertexStride + (info.vertexCount > 0 ? info.vertexCount - 1 : 0);
+        geometry.geometry.triangles.vertexStride = info.vertexStride;
+        geometry.geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
+        geometry.geometry.triangles.indexData = indexBufferAddress;
+
+        VkAccelerationStructureBuildRangeInfoKHR buildRange{};
+        buildRange.primitiveCount = triangleNum;                          // 图元数目（三角形数目）
+        buildRange.primitiveOffset = indexOffset;                         // index的起始偏移量（字节）
+        buildRange.firstVertex = info.vertexOffset / info.vertexStride;   // 所有index将加上该值来索引vertex信息
+        buildRange.transformOffset = 0;
+
+        outGeometries.push_back(geometry);
+        outBuildRanges.push_back(buildRange);
+        outMaxPrimitiveCounts.push_back(triangleNum);
+    }
+
+    // CLAS TriangleCluster op 的 InputInfo 装配：
+    // asCount=maxAccelerationStructureCount（尺寸查询传1=per-AS语义、批量构建传N）；triangleClusters为host侧
+    // 批量约束，生命周期须覆盖录制消费期（调用方栈上持有即可）。EXPLICIT=我们拍板的孤立形态（生产恒走IMPLICIT旁路）
+    static VkClusterAccelerationStructureInputInfoNV MakeClusterTriangleClusterInputInfo(
+        VkClusterAccelerationStructureTriangleClusterInputNV& triangleClusters,
+        uint32_t asCount)
+    {
+        VkClusterAccelerationStructureInputInfoNV input = {};
+        input.sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV;
+        input.maxAccelerationStructureCount = asCount;
+        input.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        input.opType = VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV;
+        input.opMode = VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_EXPLICIT_DESTINATIONS_NV;
+        input.opInput.pTriangleClusters = &triangleClusters;
+        return input;
     }
 
     static VkBuildAccelerationStructureFlagsKHR RHIBuildFlagsToVk(uint32_t flags)
@@ -726,8 +830,8 @@ public:
         case RESOURCE_STATE_DEPTH_STENCIL_ATTACHMENT:       accessFlags = graphics ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) : VK_ACCESS_NONE;       break;     // 须含READ+EARLY/LATE_FRAGMENT_TESTS阶段（深度附件读在fragment test阶段）
         case RESOURCE_STATE_UNORDERED_ACCESS:               accessFlags = compute ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) : VK_ACCESS_NONE; break;
         case RESOURCE_STATE_SHADER_RESOURCE:                accessFlags = compute ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_NONE;                               break;
-        case RESOURCE_STATE_INDIRECT_ARGUMENT:              accessFlags = graphics ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : VK_ACCESS_NONE;                    break;
-        case RESOURCE_STATE_ACCELERATION_STRUCTURE:         accessFlags = compute ? (VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR) : VK_ACCESS_NONE;   break;
+        case RESOURCE_STATE_INDIRECT_ARGUMENT:              accessFlags = graphics ? (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_COMMAND_PREPROCESS_READ_BIT_EXT | VK_ACCESS_COMMAND_PREPROCESS_WRITE_BIT_EXT) : VK_ACCESS_NONE;               break;
+        case RESOURCE_STATE_ACCELERATION_STRUCTURE:         accessFlags = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;   break;     // 删compute三元式——图形队列上AS屏障曾映射ACCESS_NONE=纯执行屏障零内存可见性，AS跨队列/跨帧内存依赖从未真正建立（多队列×恒BUILD TDR案主嫌；图形队列AS_READ|AS_WRITE完全合法）
         default:                                            LOG_FATAL("Unsupported resource state!");
         }
         return accessFlags;
@@ -754,7 +858,7 @@ public:
 
     // (状态 + 着色器频率) → 访问掩码 + 布局 + 管线阶段
     // 布局与访问仍完全由状态推导；频率仅细化shader类访问的阶段展开（新RHI流单一入口）
-    // ★buffer专有态(VERTEX/INDEX/INDIRECT/AS)不在ImageLayout覆盖集——组合入口对其跳过布局推导
+    // buffer专有态(VERTEX/INDEX/INDIRECT/AS)不在ImageLayout覆盖集——组合入口对其跳过布局推导
     static void ResourceStateToBarrierInfo(RHIResourceState state, uint32_t frequency, VkQueueFlags queueFlags,
         VkAccessFlags& outAccess, VkImageLayout& outLayout, VkPipelineStageFlags& outStages)
     {
@@ -798,6 +902,10 @@ public:
 
         if(graphics && (accessFlags & VK_ACCESS_INDIRECT_COMMAND_READ_BIT))             flags |=    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;                    // 0x00000002
 
+        // 命令预处理阶段（stream/count读+preprocess读写，随INDIRECT_ARGUMENT叠加位进来）
+        if(accessFlags & (  VK_ACCESS_COMMAND_PREPROCESS_READ_BIT_EXT |
+                            VK_ACCESS_COMMAND_PREPROCESS_WRITE_BIT_EXT))                flags |=    VK_PIPELINE_STAGE_COMMAND_PREPROCESS_BIT_EXT;           // 0x00020000
+
         if(graphics && (accessFlags & (  VK_ACCESS_INDEX_READ_BIT |
                                          VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT)))          flags |=    VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;                     // 0x00000004
 
@@ -820,7 +928,7 @@ public:
             {
                 // 频率感知：按frequency精确展开，再按队列族门控——
                 // 图形族天然支持图形+compute+RT全部shader stage；纯compute族只保留compute/RT
-                // ★必须用pipeline-stage域的映射：VkShaderStageFlagBits与VkPipelineStageFlagBits
+                // VkShaderStageFlagBits与VkPipelineStageFlagBits
                 // 数值不同位域（VERTEX=0x1 vs VERTEX_SHADER=0x8），混用=乱码stage
                 VkPipelineStageFlags stages = ShaderFrequencyToVkPipelineStageFlags(frequency);
                 if(graphics)                    flags |= stages;
@@ -978,6 +1086,48 @@ public:
         if(frequency & SHADER_FREQUENCY_ANY_HIT)        return VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
         if(frequency & SHADER_FREQUENCY_MESH)           return VK_SHADER_STAGE_MESH_BIT_EXT;
         LOG_FATAL("Unsupported frequency!");      return VK_SHADER_STAGE_ALL;
+    }
+
+    // RHI token表→Vk文法直译（DGC IndirectCommandsLayout创建用）。三个data子结构由调用方持有：
+    // vkTokens[].data.pXxx指进它们，vkCreateIndirectCommandsLayoutEXT调用期间必须valid
+    // （12-06规范核实：host-synchronization默认契约=调用期间valid即可，规范无保留注记）。
+    static void DgcTokensToVk(const RHIDgcExecutionInfo& info,
+                              VkIndirectCommandsLayoutTokenEXT(&vkTokens)[RHI_DGC_MAX_TOKEN_COUNT],
+                              VkIndirectCommandsExecutionSetTokenEXT& execToken,
+                              VkIndirectCommandsPushConstantTokenEXT& pushToken,
+                              VkIndirectCommandsIndexBufferTokenEXT& ibToken)
+    {
+        for (uint32_t i = 0; i < info.tokenCount; i++)
+        {
+            const RHIDgcToken& token = info.tokens[i];
+            vkTokens[i] = {VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT};
+            vkTokens[i].offset = token.streamOffset;
+            switch (token.type)
+            {
+            case RHI_DGC_TOKEN_EXECUTION_SET:
+                vkTokens[i].type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT;
+                execToken = {VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT,
+                             ShaderFrequencyToVkStageFlags(token.stageFlags)};
+                vkTokens[i].data.pExecutionSet = &execToken;
+                break;
+            case RHI_DGC_TOKEN_PUSH_CONSTANT:
+                vkTokens[i].type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT;
+                pushToken = {{ShaderFrequencyToVkStageFlags(token.stageFlags), token.pushOffset, token.pushSize}};
+                vkTokens[i].data.pPushConstant = &pushToken;
+                break;
+            case RHI_DGC_TOKEN_INDEX_BUFFER:
+                vkTokens[i].type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_INDEX_BUFFER_EXT;
+                ibToken = {VK_INDIRECT_COMMANDS_INPUT_MODE_VULKAN_INDEX_BUFFER_EXT};
+                vkTokens[i].data.pIndexBuffer = &ibToken;
+                break;
+            case RHI_DGC_TOKEN_DRAW:
+                vkTokens[i].type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_EXT;
+                break;
+            case RHI_DGC_TOKEN_DRAW_INDEXED:
+                vkTokens[i].type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT;
+                break;
+            }
+        }
     }
 
     static VkPrimitiveTopology PrimitiveTypeToVk(PrimitiveType primitiveType)

@@ -1,46 +1,53 @@
 #pragma once
 
 #include "Core/Math/Math.h"
-#include "Core/Serialize/Serializable.h"
 #include "Function/Render/RHI/RHIStructs.h"
 #include "Function/Render/RenderResource/RenderStructs.h"
 #include "Function/Render/RenderResource/Shader.h"
 #include "Function/Render/RenderResource/Texture.h"
-#include "Resource/Asset/Asset.h"
 #include <array>
 #include <cstdint>
 #include <memory>
 
-enum RenderPassMaskBits
+// 渲染三桶（材质单值词汇——一个材质恒属一桶；位集只在组装期产生=MaterialRelevance）
+enum EBlendMode
 {
-    PASS_MASK_NONE = 0x00000000,
-    // PASS_MASK_DEPTH_PASS = 0x00000001,           // 暂时不支持，深度pass都使用默认着色器，后面再支持override吧
-    PASS_MASK_FORWARD_PASS = 0x00000001,
-    PASS_MASK_DEFERRED_PASS = 0x00000002,
-    PASS_MASK_TRANSPARENT_PASS = 0x00000004,
-    PASS_MASK_DEFERRED_THIN_PASS = 0x00000010,  // 薄透明（HRP式queue2500：树叶/头发，进GBuffer二次绘制，写IOR/透明度）
-    // PASS_MASK_POST_PROCESS_PASS = 0x00000008,    // 后处理的screen pass也暂时不支持
-
-	PASS_MASK_MAX_ENUM = 0x7FFFFFFF,	//
+    BLEND_Opaque = 0,       // 桶1：不透明（GBuffer延迟主箱；材质默认）
+    BLEND_Translucent,      // 桶2：透明（TRANSPARENT_PASS槽nullptr在册，现由ForwardPass兜底=背景/透明域）
+    BLEND_Masked,           // 桶3：masked（树叶/头发；暂无绘制者，"GBuffer二桶归一"设计挂账在册）
 };
-using RenderPassMasks = uint32_t;
+
+// 相关性摘要（UE FMaterialRelevance同款：纯位+|=，全卡唯一函数；不由Material持有——
+//   组装期GetRelevance()逐材质现算，收集期逐Section |= 成摆放级并集；测试=直读具名位）
+struct MaterialRelevance
+{
+    union
+    {
+        struct
+        {
+            uint32_t bOpaque      : 1;   // 桶1：不透明（GBuffer延迟主箱）
+            uint32_t bTranslucent : 1;   // 桶2：透明（ForwardPass兜底）
+            uint32_t bMasked      : 1;   // 桶3：masked（暂无绘制者，二桶归一挂账）
+            uint32_t bCastShadow  : 1;   // 阴影准入（RT instance mask bit1源）
+            uint32_t bSky         : 1;   // 支线位：背景替换层（UE bIsSky直译；SkyPass专属，Depth/GBuffer排天）
+            uint32_t unused       : 27;
+        };
+        uint32_t raw = 0;
+    };
+
+    MaterialRelevance& operator|=(const MaterialRelevance& o) { raw |= o.raw; return *this; }
+};
 
 // 约等于Unity 的 shaderlab文件的抽象，拆成了Material+索引各个shader文件
 // 到底应该如何抽象材质类？不是不能参考，但是太复杂了
 // 目前选择不提供完整的光栅管线状态设置，仅设置材质的参数信息和着色器信息，（以及对应的延迟/前向管线？）
 // TODO 给材质提供Uniform buffer？也只需要bindless就可以实现
-class Material : public Asset, public AssetBinder
+class Material
 {
 public:
     Material();
     Material(const Material& other) = default;  // 可以拷贝构造
     ~Material();
-
-    virtual std::string GetAssetTypeName() override 		{ return "Material Asset"; }
-    virtual AssetType GetAssetType() override               { return ASSET_TYPE_MATERIAL; }
-
-    virtual void OnLoadAsset() override;
-    virtual void OnSaveAsset() override;
 
     uint32_t GetMaterialID()                                { return materialID; }
 
@@ -92,24 +99,30 @@ public:
 
     // 渲染管线设置
     uint32_t RenderQueue()                                  { return renderQueue; }
-    RenderPassMasks RenderPassMask()                        { return renderPassMask; }  
-    RasterizerCullMode CullMode()                           { return cullMode; }  
-    RasterizerFillMode GetFillMode()                        { return fillMode; }  
-    bool DepthTest()                                        { return depthTest;}
-    bool DepthWrite()                                       { return depthWrite; }
-    CompareFunction DepthCompare()                          { return depthCompare; }
-    bool UseForDepthPass()                                  { return useForDepthPass; }
+    EBlendMode BlendMode()                                  { return blendMode; }
+    RasterizerCullMode CullMode()                           { return cullMode; }
+    RasterizerFillMode GetFillMode()                        { return fillMode; }
     bool CastShadow()                                       { return castShadow; }
+    bool Sky()                                              { return sky; }
+
+    // 组装期摘要现算（UE UMaterialInterface::GetMaterialRelevance同款：从自持字段填位）
+    MaterialRelevance GetRelevance() const
+    {
+        MaterialRelevance r = {};
+        r.bOpaque      = (blendMode == BLEND_Opaque);
+        r.bTranslucent = (blendMode == BLEND_Translucent);
+        r.bMasked      = (blendMode == BLEND_Masked);
+        r.bCastShadow  = castShadow;
+        r.bSky         = sky;
+        return r;
+    }
 
     void SetRenderQueue(uint32_t queue)                     { renderQueue = queue; }
-    void SetRenderPassMask(RenderPassMasks mask)            { renderPassMask = mask; }
+    void SetBlendMode(EBlendMode mode)                      { blendMode = mode; }
     void SetCullMode(RasterizerCullMode cull)               { cullMode = cull; }
     void SetFillMode(RasterizerFillMode fill)               { fillMode = fill; }
-    void SetDepthTest(bool test)                            { depthTest = test;}
-    void SetDepthWrite(bool write)                          { depthWrite = write; }
-    void SetDepthCompare(CompareFunction compare)           { depthCompare = compare; }
-    void SetUseForDepthPass(bool use)                       { useForDepthPass = use; }
     void SetCastShadow(bool shadow)                         { castShadow = shadow; }
+    void SetSky(bool sky)                                   { this->sky = sky; }
 
 protected:
     Vec4 baseColor = Vec4::Ones();
@@ -149,52 +162,17 @@ protected:
 protected:
     // 渲染管线设置
     uint32_t renderQueue = 1000;                                // 用于指示渲染顺序
-    RenderPassMasks renderPassMask = PASS_MASK_DEFERRED_PASS;   // 用于指示和标记特定pass，方便对应的mesh pass收集
+    EBlendMode blendMode = BLEND_Opaque;                        // 三桶归属（材质默认第一桶不透明）
+                                                                // TODO 是否加入混合信息？
 
     RasterizerCullMode cullMode = CULL_MODE_BACK;               // 剔除模式
     RasterizerFillMode fillMode = FILL_MODE_SOLID;              // 填充模式
-    bool depthTest = true;                                      // 深度测试
-    bool depthWrite = true;                                     // 深度写入
-    CompareFunction depthCompare = COMPARE_FUNCTION_LESS_EQUAL; // 深度测试函数
-                                                                // TODO 是否加入混合信息？
-
-    bool useForDepthPass = true;                                // 是否加入深度pass渲染
     bool castShadow = true;                                     // 是否加入阴影pass渲染
-    
+    bool sky = false;                                           // 是否天空/背景替换层（bSky支线位源）
 
     // GPU 数据
     MaterialInfo materialInfo;      // 提交给GPU的信息和下标ID
     uint32_t materialID;
-
-private:
-    BeginSerailize()
-    SerailizeBaseClass(Asset)
-    SerailizeBaseClass(AssetBinder)
-    ar(cereal::make_nvp("diffuse", baseColor));   // 键名保持"diffuse"以兼容旧资产
-    SerailizeEntry(emission)
-    SerailizeEntry(roughness)
-    SerailizeEntry(metallic)
-    SerailizeEntry(alphaClip)
-    SerailizeEntry(useVertexColor)
-    SerailizeEntry(ior)
-    SerailizeEntry(iridescence)
-    SerailizeEntry(index2)
-    SerailizeEntry(dinc)
-    SerailizeEntry(textureScale)
-    SerailizeEntry(ints)
-    SerailizeEntry(floats)
-    SerailizeEntry(colors)
-    SerailizeEntry(renderQueue)
-    SerailizeEntry(renderPassMask)
-    SerailizeEntry(cullMode)
-    SerailizeEntry(fillMode)
-    SerailizeEntry(depthTest)
-    SerailizeEntry(depthWrite)
-    SerailizeEntry(depthCompare)
-    SerailizeEntry(castShadow)
-    EndSerailize
-
-    EnableAssetEditourUI()
 };
 using MaterialRef = std::shared_ptr<Material> ;
 

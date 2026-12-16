@@ -144,6 +144,9 @@ private:
     // Step C：提交计划组装（写入 executor->submitPlan）——零值分配（wait/signal全由Phase 7定稿），
     // 只做聚合：批waits=批内逐时间线max+支配去重；每批每时间线恰一条signal=批内最大值（规则①）
     void build_submit_plan(PerFrameCommonResourceRef executor);
+    // 整帧提交计划的跨队列wait全貌复查——按提交序重放+覆盖前沿
+    // 传递闭包，逐pass×逐资源校验"上触队列的信号值被本批前沿覆盖"，缺口=丢wait确定性捕获
+    void audit_plan_cross_queue_coverage(const std::vector<std::pair<uint32_t, uint32_t>>& planQB, PerFrameCommonResourceRef executor);
     // Step D：piece均衡分配 + workers并行录制 + 主线程串行区录制 + 回填计划
     void record_all(RDGDependencyGraphRef graph, PerFrameCommonResourceRef executor);
 

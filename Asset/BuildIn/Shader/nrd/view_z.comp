@@ -34,7 +34,7 @@ void main()
     vec2 uv         = ScreenPixToUV(pixel);
     float depth     = texelFetch(DEPTH[0], pixel, 0).r;
     float viewZ     = ScreenToView(uv, depth).z;
-    if(depth == 1.0f)
+    if(depth > 0.99999f)   // 阈值化同gi_merge（12-09黑楔案：skybox舍入ε）
         viewZ = sign(viewZ) * 1e5;
 
     vec4 gbffer1    = texelFetch(G_BUFFER_NORMAL_SPECF, pixel,0);

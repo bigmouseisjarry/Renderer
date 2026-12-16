@@ -34,6 +34,9 @@ using RHIShaderRef = std::shared_ptr<class RHIShader> ;
 using RHIShaderBindingTableRef = std::shared_ptr<class RHIShaderBindingTable> ;
 using RHITopLevelAccelerationStructureRef = std::shared_ptr<class RHITopLevelAccelerationStructure> ;
 using RHIBottomLevelAccelerationStructureRef = std::shared_ptr<class RHIBottomLevelAccelerationStructure> ;
+using RHIClusterAccelerationStructurePoolRef = std::shared_ptr<class RHIClusterAccelerationStructurePool> ;	// clasp
+using RHIClusterBottomLevelStructureRef = std::shared_ptr<class RHIClusterBottomLevelStructure> ;			// cblas
+using RHIDgcExecutionRef = std::shared_ptr<class RHIDgcExecution> ;		// dgcex（DGC资源化
 using RHIRootSignatureRef = std::shared_ptr<class RHIRootSignature> ;
 using RHIDescriptorSetRef = std::shared_ptr<class RHIDescriptorSet> ;
 using RHIGraphicsPipelineRef = std::shared_ptr<class RHIGraphicsPipeline> ;
@@ -60,6 +63,8 @@ enum RHIResourceType : uint32_t	// 此处的倒序也是有效的析构顺序
 	RHI_SHADER_BINDING_TABLE,
 	RHI_TOP_LEVEL_ACCELERATION_STRUCTURE,
 	RHI_BOTTOM_LEVEL_ACCELERATION_STRUCTURE,
+	RHI_CLUSTER_ACCELERATION_STRUCTURE_POOL,	
+	RHI_CLUSTER_BOTTOM_LEVEL_STRUCTURE,			
 
 	RHI_ROOT_SIGNATURE,
 	RHI_DESCRIPTOR_SET,
@@ -67,6 +72,7 @@ enum RHIResourceType : uint32_t	// 此处的倒序也是有效的析构顺序
 	RHI_GRAPHICS_PIPELINE,
 	RHI_COMPUTE_PIPELINE,
 	RHI_RAY_TRACING_PIPELINE,
+	RHI_DGC_EXECUTION,		
 
 	RHI_QUEUE,
 	RHI_SURFACE,
@@ -759,7 +765,7 @@ struct RHIIndexedIndirectCommand
     uint32_t    firstInstance;
 };
 
-struct RHIIndirectCommand 
+struct RHIIndirectCommand
 {
     uint32_t    vertexCount;
     uint32_t    instanceCount;
@@ -767,7 +773,47 @@ struct RHIIndirectCommand
     uint32_t    firstInstance;
 };
 
-// 光追加速结构相关flags（与Vulkan位一一对应；语义背书=spec raytraversal.adoc"Ray Opacity Culling"节）
+enum RHIDgcTokenType : uint32_t
+{
+    RHI_DGC_TOKEN_EXECUTION_SET,     // 流数据=u32执行集下标
+    RHI_DGC_TOKEN_PUSH_CONSTANT,     // 流数据=raw数据块（写进pushOffset起的pushSize字节）
+    RHI_DGC_TOKEN_INDEX_BUFFER,      // 流数据=addr 8B+size u32+indexType u32（VULKAN模式，官方结构16B）
+    RHI_DGC_TOKEN_DRAW,              // 流数据=VkDrawIndirectCommand
+    RHI_DGC_TOKEN_DRAW_INDEXED,      // 流数据=VkDrawIndexedIndirectCommand
+};
+
+#define RHI_DGC_MAX_TOKEN_COUNT 8
+
+struct RHIDgcToken
+{
+    RHIDgcTokenType type;
+    uint32_t streamOffset;           // 行内字节偏移
+    uint32_t pushOffset;             // PUSH_CONSTANT专用：写进push块的偏移
+    uint32_t pushSize;               // PUSH_CONSTANT专用：字节数
+    ShaderFrequency stageFlags;      // EXECUTION_SET/PUSH_CONSTANT专用：着色器阶段位
+};
+
+struct RHIDgcExecutionInfo
+{
+    RHIGraphicsPipelineRef initialPipeline;   // 创建当事人：文法layout来源+执行集initial+Draw预绑保底 三合一
+    uint32_t capacity;                        // 执行集容量=write-once位图位宽
+    uint32_t maxSequenceCount;                // 行数上限（preprocess查询口径——三者同源）
+    uint32_t maxDrawCount;                    // 每序列draw数（恒1）
+    uint32_t streamStride;                    // 行宽字节（64/32）
+    RHIDgcToken tokens[RHI_DGC_MAX_TOKEN_COUNT];
+    uint32_t tokenCount;
+};
+
+struct RHIGeneratedCommandsInfoEXT
+{
+    RHIBufferRef streamBuffer;           // 行数据（间接命令流；Vulkan内部取BDA）
+    uint64_t     streamSize;             // 行数据区大小（indirectAddressSize）
+    RHIBufferRef sequenceCountBuffer;    // u32行数载体（GPU产物或CPU常量；Vulkan内部取BDA）
+    uint64_t     sequenceCountOffset;    // count在载体内的字节偏移（cluster meta=execCount域；mesh=0）
+    RHIDgcExecutionRef resource;         // 段执行器（文法+执行集+上限+汇编尺寸一揽子）
+    RHIBufferRef preprocess;             // 汇编产物（本帧槽块；资源每帧槽实例恰一块）
+};
+
 enum RHIGeometryFlagBits : uint32_t	// 几何构建flags（BLAS三角几何用；TLAS的instances几何不在不透明度判定链上，恒0）
 {
 	RHI_GEOMETRY_OPAQUE = 1 << 0,						// opaque：命中不走any-hit确认
@@ -813,7 +859,25 @@ struct RHIAccelerationStructureInstanceInfo
     uint32_t    shaderBindingTableOffset;
 	uint32_t	flags = RHI_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE;	// RHIGeometryInstanceFlagBits
     RHIBottomLevelAccelerationStructureRef    blas;
+    RHIClusterBottomLevelStructureRef    cblas;   
+};
 
+// 薄顶盖每帧构建（BUILD_CLUSTERS_BOTTOM_LEVEL，EXPLICIT destinations）——一命令组全部模型。
+// infoBuffer=srcInfosArray源（16B/模型{count,stride,u64 refAddress}；count=traversal原子append产物，
+// writer线程DFS前自复位——单线程写单模型count，帧槽fence保上帧build读毕，零reset机制）
+struct RHIClusterBottomLevelBuildInfoNV
+{
+    RHIBufferRef infoBuffer;        // srcInfosArray（16B×modelCount，本帧槽）
+    RHIBufferRef dstAddressBuffer;  // EXPLICIT目的地（u64×modelCount，加载期烙死，本帧槽）；IMPLICIT=驱动回写目标
+    RHIBufferRef dstSizeBuffer;     // 逐模型AS尺寸（u32×modelCount，加载期查询，本帧槽）
+    RHIBufferRef scratch;           // 本帧槽scratch（尺寸=加载期按(Σ,max)查询）
+    uint32_t modelCount = 0;        // maxAccelerationStructureCount（host）
+    uint32_t maxClustersPerAS = 0;  // opInput约束：单AS最大簇引用数
+    uint32_t totalClustersMax = 0;  // opInput约束：Σ簇引用上限
+    uint32_t useImplicit = 0;       // 1=IMPLICIT_DESTINATIONS（UE恒IMPLICIT+样例默认形态——
+                                    //   EXPLICIT下BL不传播clusterID已字节级定罪；IMPLICIT下驱动自选地址+回写dstAddressBuffer）
+    RHIBufferRef implicitPoolBuffer;        // IMPLICIT池缓冲（dstImplicitData解析源；与兄弟字段同形态=资源+偏移）
+    uint64_t implicitPoolAddressOffset = 0; // 池内偏移（slot/奇偶sub-arena算术由调用方持有）
 };
 
 struct Extent2D 
@@ -1121,7 +1185,14 @@ struct RHIShaderBindingTableInfo
 		hitGroups.push_back({closestHitShader, anyHitShader, intersectionShader}); 
 	}
 	void AddMissGroup(RHIShaderRef rayMissShader) { missGroups.push_back(rayMissShader); }
-	
+
+	// v2SBT hit区record扩张——record=句柄+payload两段
+	// hitRecordCount：record铺设数（0=hitGroups.size()，存量行为不变；>组数→铺到N条，record i装第(i%组数)组句柄）
+	// hitRecordPayloadSize：每record句柄后的payload字节数（0=纯句柄；stride=roundUp(句柄+payload, shaderGroupHandleSize)）
+	// 铺的是SBT buffer记录（句柄字节复制/payload区0xFF填充），pipeline组数恒=hitGroups.size()（4096组驱动挂死教训）
+	uint32_t hitRecordCount     = 0;
+	uint32_t hitRecordPayloadSize = 0;
+
 	struct HitGroup
 	{
 		RHIShaderRef closestHitShader;			// 最近命中着色器
@@ -1135,26 +1206,65 @@ struct RHIShaderBindingTableInfo
 
 };
 
-// TLAS创建信息（纯创建期契约：flags属UPDATE契约值不可逐帧变，故不进帧内构建接口）
+// TLAS创建信息（纯创建期契约：flags创建期烧死，帧内构建不接收flags）
 struct RHITopLevelAccelerationStructureInfo
 {
 	uint32_t maxInstance;		// 超额容量（尺寸查询按此分配；帧内构建instance数须≤此值）
-	uint32_t flags = RHI_BUILD_ALLOW_UPDATE | RHI_BUILD_PREFER_FAST_BUILD;	// RHIAccelerationStructureBuildFlagBits
+	uint32_t flags = RHI_BUILD_PREFER_FAST_BUILD;	
+};
 
+// BLAS几何切片：共享单buffer对上的一个IB窗口=一个geometry（UE FStaticMeshSection/segment语义，非物理拆分）
+struct RHIBlasGeometrySlice
+{
+	uint32_t triangleNum = 0;       // 本段三角形数
+	uint32_t indexOffset = 0;       // 本段在IB内的起始偏移（字节单位，直通buildRange.primitiveOffset）
 };
 
 struct RHIBottomLevelAccelerationStructureInfo
 {
 	RHIBufferRef vertexBuffer;
 	RHIBufferRef indexBuffer;
-	uint32_t triangleNum;
 	uint32_t vertexStride = 0;
-	uint32_t indexOffset = 0;
 	uint32_t vertexOffset = 0;
 	uint32_t vertexCount = 0;    // BLAS几何真实顶点数
 	uint32_t geometryFlags = RHI_GEOMETRY_OPAQUE;			// RHIGeometryFlagBits（alpha-test材质去OPAQUE）
 	uint32_t buildFlags = RHI_BUILD_PREFER_FAST_TRACE;		// RHIAccelerationStructureBuildFlagBits
+	std::vector<RHIBlasGeometrySlice> geometrySlices;		// 每切片一geometry窗口
 
+};
+
+// 刀3 CLAS（VK_NV_cluster_acceleration_structure）：单簇构建描述（BuildClusterAccelerationStructuresNV入参）。
+// 页直引：偏移=sourceBuffer内绝对字节偏移（全局页字节基址+页段基址+簇内偏移×步长，manager侧换算），
+// 几何零物化——build命令直接从页buffer读位置(u16索引/f32位置)组AS
+struct RHIClusterBuildDescNV
+{
+	uint64_t vertexByteOffset = 0;      // 位置段（f32×3连续，stride=12）
+	uint64_t indexByteOffset = 0;       // 索引段（u16连续，stride=2；前缀=真实三角域）
+	uint32_t triangleCount = 0;         // 真实三角数（ghost凑位不进build）
+	uint32_t vertexCount = 0;
+	uint32_t clusterID = 0;             // 命中侧OpRayQueryGetIntersectionClusterIdNV原样返回：{page:16,clusterInPage:16}全局打包
+	uint32_t geometryIndexBase = 0;     // per-triangle geometryIndex基值（geometryIndexAndFlagsBuffer逐三角packed；默认0=全零packed。
+	                                    //   A′定位刀验证通道后退役，留作per-簇身份API位——VULKANRHI侧VUID-10496对账在）
+	uint32_t positionTruncateBitCount = 0;   // 位置量化位数控（0=页f32全精度，生产恒0；样例vk_lod_clusters恒非0）
+};
+
+// clasp建造输入——一次NV批量build（EXPLICIT destinations）的全部原料。
+// 建造一体构造（加载期一次，immediate submit——经典BLAS同款收尾）；产物=池buffer+逐簇地址
+struct RHIClusterAccelerationStructureInfoNV
+{
+	RHIBufferRef vertexSourceBuffer;	// 位置源（全局页buffer直引）
+	RHIBufferRef indexSourceBuffer;		// u32索引暂存（调用方装配物化；资源保活镜像——build直引其内存）
+	std::vector<RHIClusterBuildDescNV> descs;	// 逐簇建造描述（调用方从页数据装配）
+};
+
+// cblas户口输入——既有buffer区间上的AS对象注册（只办户口不build，VUID-12281合规；
+// 原CreateBottomLevelAccelerationStructureObject功能收编）。槽语义（FRAMES_IN_FLIGHT/奇偶半区）
+// 由调用方换算成全池绝对offset传入——本结构不知道槽的存在
+struct RHIClusterBottomLevelStructureInfo
+{
+	RHIBufferRef arenaBuffer;	// 合并池宿主（资源持引用保活——carve所在buffer不得悬空）
+	uint64_t offset = 0;		// 全池绝对字节偏移（含槽基）
+	uint64_t size = 0;			// carve字节数（host尺寸查询对齐256后）
 };
 
 // 着色器资源绑定条目

@@ -28,7 +28,7 @@ layout(push_constant) uniform SVGFSetting
 #define THREAD_SIZE_Z 1
 
 shared vec3 SHARED_COLOR[THREAD_SIZE_X][THREAD_SIZE_Y];
-shared uint SHARED_OBJECT_ID[THREAD_SIZE_X][THREAD_SIZE_Y];
+shared uint SHARED_PRIMITIVE_INSTANCE_ID[THREAD_SIZE_X][THREAD_SIZE_Y];
 
 layout (local_size_x = THREAD_SIZE_X, 
 		local_size_y = THREAD_SIZE_Y, 
@@ -42,10 +42,10 @@ void main()
     vec2 uv             = ScreenPixToUV(pixel); 
 
     vec3 color 			= imageLoad(CURRENT_COLOR_VARIANCE[0], pixel).xyz;
-    uint objectID       = FetchObjectIDTex(pixel);
+    uint primitiveInstanceID       = FetchPrimitiveInstanceIDTex(pixel);
     float luminance     = RGBtoLuminance(color);
     SHARED_COLOR[localPixel.x][localPixel.y] = color;
-    SHARED_OBJECT_ID[localPixel.x][localPixel.y] = objectID;
+    SHARED_PRIMITIVE_INSTANCE_ID[localPixel.x][localPixel.y] = primitiveInstanceID;
     barrier();
 
     float maxLuminance = -1000.0f;
@@ -62,9 +62,9 @@ void main()
             if (x == 0 && y == 0) continue;
 
             vec3 sampleColor    = SHARED_COLOR[samplePixel.x][samplePixel.y];
-            uint sampleObjectID = SHARED_OBJECT_ID[samplePixel.x][samplePixel.y];
+            uint sampleObjectID = SHARED_PRIMITIVE_INSTANCE_ID[samplePixel.x][samplePixel.y];
             float sampleLuminance = RGBtoLuminance(sampleColor);
-            if (sampleObjectID != objectID) continue;
+            if (sampleObjectID != primitiveInstanceID) continue;
 
             if (maxLuminance < sampleLuminance)
             {

@@ -19,6 +19,10 @@ void ClipmapPass::Init()
     sbtInfo.AddRayGenGroup(rayGenShader.shader);
     sbtInfo.AddHitGroup(closestHitShader.shader, nullptr, nullptr);
     sbtInfo.AddMissGroup(rayMissShader.shader);
+    // v2SBT hit区铺record（容量+payload来自RT域manager），管线创建后注册回manager收payload喂数
+    auto rayTraceManager = EngineContext::Render()->GetRayTraceManager();
+    sbtInfo.hitRecordCount       = rayTraceManager->GetRTRecordCapacity();
+    sbtInfo.hitRecordPayloadSize = sizeof(RTRecordRow);
     RHIShaderBindingTableRef sbt = EngineContext::RHI()->CreateShaderBindingTable(sbtInfo);
 
     RHIRootSignatureInfo rootSignatureInfo = {};
@@ -32,6 +36,7 @@ void ClipmapPass::Init()
     pipelineInfo.rootSignature              = rootSignature;
     pipelineInfo.shaderBindingTable         = sbt;
     rayTracingPipeline   = backend->CreateRayTracingPipeline(pipelineInfo);
+    rayTraceManager->RegisterRayTracingPipeline(rayTracingPipeline);
 
     Extent3D extent = Extent3D( CLIPMAP_VOXEL_COUNT,    
                                 CLIPMAP_VOXEL_COUNT * CLIPMAP_MIPLEVEL, 
@@ -90,21 +95,13 @@ void ClipmapPass::Build(RDGBuilder& builder)
         {
             std::string index = " [" + std::to_string(i) + "]";
 
-            RDGBufferHandle cardUpdate = builder.GetOrCreateBuffer("Surface Cache Card Update")
-                .Import(EngineContext::RenderResource()->GetCardUpdateBuffer(), RESOURCE_STATE_UNORDERED_ACCESS)
-                .Finish();
-
+            // cardUpdate已随SC退役
             RDGRayTracingPassHandle pass = builder.CreateRayTracingPass(GetName() + index)
                 .PassIndex(i)
                 .RootSignature(rootSignature)
                 .Shaders({rayGenShader.shader, rayMissShader.shader, closestHitShader.shader})   
-                .ReadWrite(2, SET2_BINDING_MESH_CARD_READBACK, 0, cardUpdate)
-                .Read(2, SET2_BINDING_SURFACE_CACHE, 0, builder.GetTexture("Surface Cache Diffuse/Metallic"))
-                .Read(2, SET2_BINDING_SURFACE_CACHE, 1, builder.GetTexture("Surface Cache Normal/Roughness"), VIEW_TYPE_2D, {})
-                .Read(2, SET2_BINDING_SURFACE_CACHE, 2, builder.GetTexture("Surface Cache Emission"), VIEW_TYPE_2D, {})
-                .Read(2, SET2_BINDING_SURFACE_CACHE, 3, builder.GetTexture("Surface Cache Lighting"), VIEW_TYPE_2D, {})
-                .Read(2, SET2_BINDING_SURFACE_CACHE, 4, builder.GetTexture("Surface Cache Depth"), VIEW_TYPE_2D, {})
-                .ReadAccelerationStructure(builder.GetBuffer("TLAS Storage"))
+                // 原MESH_CARD_READBACK写戳+5张atlas读边（考古见1daa5b3）
+                .ReadAccelerationStructure(2, SET2_BINDING_TLAS, builder.GetBuffer("TLAS Storage"))
                 .ReadWrite(2, SET2_BINDING_CLIPMAP_A, 0, clipmapTex, VIEW_TYPE_3D)
                 .ReadWrite(2, SET2_BINDING_CLIPMAP_B, 0, clipmapBuf)
                 .Execute([&](RDGPassContext context) {       

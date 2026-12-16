@@ -14,9 +14,6 @@
 #include <memory>
 #include <ostream>
 
-CEREAL_REGISTER_TYPE(DirectionalLightComponent)
-CEREAL_REGISTER_POLYMORPHIC_RELATION(Component, DirectionalLightComponent)
-
 void DirectionalLightComponent::OnInit()
 {
 	Component::OnInit();

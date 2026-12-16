@@ -9,26 +9,6 @@
 #include <set>
 #include <vector>
 
-CEREAL_REGISTER_TYPE(Scene)
-CEREAL_REGISTER_POLYMORPHIC_RELATION(Asset, Scene)
-
-void Scene::OnLoadAsset()
-{
-    for(auto& entity : entities) 
-    {
-        entity->Load();
-        entity->Init();
-    }
-}
-
-void Scene::OnSaveAsset() 
-{
-    for(auto& entity : entities) 
-    {
-        entity->Save();
-    }
-}
-
 void Scene::Tick(float deltaTime)
 {
     //std::array<std::set<std::shared_ptr<Component>>, COMPONENT_TYPE_MAX_ENUM> componentSets;

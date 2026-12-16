@@ -1,77 +1,45 @@
 #include "TimerWidget.h"
 
-#include "Core/Util/TimeScope.h"
+#include "Function/Global/EngineContext.h"
 
-#include "imgui_widget_flamegraph.h"
-#include <algorithm>
-#include <array>
-#include <string>
+#include <chrono>
+#include <cstdio>
+#include <imgui.h>
 
-static std::array<TimePoint, 2> period;
+// FPS阈值着色（12-07风格定案：RGB预pow2.2解码域，与UI_*宏同域——linear写入+present encode后
+// 屏显≈原值。阈值对齐NRD :1190-1194：<59.5绿 / <29.5黄 / 其余红）
+static const ImVec4 kFpsGreen  = ImVec4(0.2176f, 0.7931f, 0.0f, 1.0f);   // (0.5, 0.9, 0)^2.2
+static const ImVec4 kFpsYellow = ImVec4(1.0f, 0.7931f, 0.0f, 1.0f);      // (1.0, 0.9, 0.0)^2.2
+static const ImVec4 kFpsRed    = ImVec4(1.0f, 0.0063f, 0.0f, 1.0f);      // (1.0, 0.1, 0.0)^2.2
 
-static void ProfilerValueGetter(float* startTimestamp, float* endTimestamp, ImU8* level, const char** caption, const void* data, int idx)
+void TimerWidget::Build()
 {
-    auto scopes = (TimeScopes*) data;
+    // 自采样帧间隔（本函数节拍=编辑UI pass每帧一次=渲染线程真实帧cadence）
+    static auto last = std::chrono::steady_clock::now();
+    auto now = std::chrono::steady_clock::now();
+    float dt = std::chrono::duration<float, std::milli>(now - last).count();
+    last = now;
+    if (dt <= 0.0f || dt > 1000.0f)
+        dt = 16.7f;   // 首帧/断点暂停的超大间隔不进统计
 
-    auto& firstScope = scopes->GetScopes()[0];
-    auto& scope = scopes->GetScopes()[idx];
+    // 指数平滑（NRD GetVerySmoothedFrameTime同思路：慢跟随，~20帧窗口）
+    static float smoothed = 16.7f;
+    smoothed += (dt - smoothed) * 0.05f;
 
-    if (startTimestamp)
-    {
-        auto time = std::chrono::duration_cast<std::chrono::microseconds>(scope->GetBeginTime() - period[0]);
-        *startTimestamp = (float)time.count() / 1000;
-    }
-    if (endTimestamp)
-    {
-        auto time = std::chrono::duration_cast<std::chrono::microseconds>(scope->GetEndTime() - period[0]);
-        *endTimestamp = (float)time.count() / 1000;
-    }
-    if (level)
-    {
-        *level = scope->GetDepth();
-    }
-    if (caption)
-    {
-        *caption = scope->name.c_str();
-    }
-}
+    // 原始帧时间滚动环形缓冲（NRD m_FrameTimes同款：原始dt入环，plot范围=平滑值×[0.5,1.5]）
+    static float frameTimes[100] = {};
+    static int head = 0;
+    frameTimes[head] = dt;
+    head = (head + 1) % 100;
 
-void TimerWidget::TimeScopeUI(const std::map<uint32_t, std::shared_ptr<TimeScopes>>& timeScopes)
-{
-    period = {};
-    bool init = false;
-    for(auto& pair : timeScopes)
-    {
-        if(pair.second && pair.second->GetScopes().size() > 0)
-        {
-            auto& begin = pair.second->GetBeginTime();
-            auto& end = pair.second->GetEndTime();
-            
-            period[0] = init ? std::min(begin, period[0]) : begin;
-            period[1] = init ? std::max(end, period[1]) : end;
-            init = true;
-        }
-    }
-    auto time = std::chrono::duration_cast<std::chrono::microseconds>(period[1] - period[0]);
-    float scaleMax = (float)time.count() / 1000;
+    float fps = 1000.0f / smoothed;
+    ImVec4 color = (fps < 29.5f) ? kFpsRed : (fps < 59.5f) ? kFpsYellow : kFpsGreen;
 
-    for(auto& pair : timeScopes)
-    {
-        auto scopes = pair.second.get();
-        if(scopes)
-        {
-            std::string name = "[" + std::to_string(pair.first) + "] Thread Time";
+    int height = EngineContext::Render()->GetWindowsExtent().height;
+    char overlay[128];
+    snprintf(overlay, sizeof(overlay), "%.1f FPS (%.2f ms) @ %up", fps, smoothed, height);
 
-            ImGuiWidgetFlameGraph::PlotFlame(
-                "", 
-                ProfilerValueGetter, 
-                scopes, 
-                scopes->Size(),
-                0,
-                name.c_str(), 
-                0, 
-                scaleMax, 
-                ImVec2(0, 0));
-        }
-    }
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::PlotLines("##FrameTimePlot", frameTimes, 100, head, overlay, smoothed * 0.5f, smoothed * 1.5f, ImVec2(0.0f, 70.0f));
+    ImGui::PopStyleColor();
 }

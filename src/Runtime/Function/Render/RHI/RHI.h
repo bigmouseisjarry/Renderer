@@ -73,15 +73,21 @@ public:
 
     virtual RHIBottomLevelAccelerationStructureRef CreateBottomLevelAccelerationStructure(const RHIBottomLevelAccelerationStructureInfo& info) = 0;
 
+    virtual RHIClusterAccelerationStructurePoolRef CreateClusterAccelerationStructuresNV(const RHIClusterAccelerationStructureInfoNV& info) = 0;
+
+    virtual RHIClusterBottomLevelStructureRef CreateClusterBottomLevelStructure(const RHIClusterBottomLevelStructureInfo& info) = 0;
+
+    virtual uint64_t QueryClusterBottomLevelBuildSizeNV(uint32_t maxTotalClusters, uint32_t maxClustersPerAS, uint64_t* outScratch = nullptr, uint32_t maxASCount = 1) = 0;
+
     //根签名，描述符 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 
     virtual RHIRootSignatureRef CreateRootSignature(const RHIRootSignatureInfo& info) = 0;
 
     //管线状态 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-    // 开始渲染将不再作为后端的一种资源来做存储
-
     virtual RHIGraphicsPipelineRef CreateGraphicsPipeline(const RHIGraphicsPipelineInfo& info) = 0;
+
+    virtual RHIDgcExecutionRef CreateDgcExecution(const RHIDgcExecutionInfo& info) = 0;   // 段执行器一体构造（文法+执行集+preprocess）
 
     virtual RHIComputePipelineRef CreateComputePipeline(const RHIComputePipelineInfo& info) = 0;
 
@@ -140,11 +146,6 @@ public:
 
     virtual void Submit(const RHIQueueSubmitBatch& batch, const std::vector<RHICommandContextRef>& contexts) = 0;
 
-    // UE RHI彻底做了资源状态（如VkImageLayout）等的屏蔽封装
-    // 和BeginTransitions，FVulkanLayoutManager等有关
-    // 参考Sakura Engine还是做暴露吧
-    // resource state的屏蔽应该在RDG等层级处理，而不是RHI
-
     virtual void TextureBarrier(const RHITextureBarrier& barrier) = 0;
 
     virtual void BufferBarrier(const RHIBufferBarrier& barrier) = 0;
@@ -157,11 +158,13 @@ public:
 
     virtual void CopyTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource) = 0;
 
+    virtual void BlitTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource, FilterType filter = FILTER_TYPE_NEAREST) = 0;   // 12-07实验
+
     virtual void GenerateMips(RHITextureRef src) = 0;
 
-    // TLAS帧内构建/更新的一步完成入口：instance写入本槽buffer + 推导乒乓mode
-    // （count与对端槽上次构建一致→UPDATE(src=对端)，否则降级BUILD）+ 录制构建命令
     virtual void BuildTopLevelAccelerationStructure(RHITopLevelAccelerationStructureRef tlas, const std::vector<RHIAccelerationStructureInstanceInfo>& instances) = 0;
+
+    virtual void BuildClusterBottomLevelStructuresNV(const RHIClusterBottomLevelBuildInfoNV& buildInfo) = 0;
 
     virtual void PushEvent(const std::string& name, Color3 color) = 0;   //Label?
 
@@ -207,6 +210,8 @@ public:
 
     virtual void DrawIndirect(RHIBufferRef argumentBuffer, uint32_t offset, uint32_t drawCount) = 0;
 
+    virtual void ExecuteGeneratedCommandsEXT(const RHIGeneratedCommandsInfoEXT& info) = 0;
+
     virtual void DrawIndexedIndirect(RHIBufferRef argumentBuffer, uint32_t offset, uint32_t drawCount) = 0;
 
     //ImGui /////////////////////////////////////////////////////////////////////////////////////
@@ -242,6 +247,8 @@ public:
     virtual void CopyBuffer(RHIBufferRef src, uint64_t srcOffset, RHIBufferRef dst, uint64_t dstOffset, uint64_t size) = 0;
 
     virtual void CopyTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource) = 0;
+
+    virtual void BlitTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource, FilterType filter = FILTER_TYPE_NEAREST) = 0;   // 12-07实验
 
     virtual void GenerateMips(RHITextureRef src) = 0;
 };

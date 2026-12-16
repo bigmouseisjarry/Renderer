@@ -62,7 +62,7 @@ void main()
 			neighborNormal[j] = DecodeGBufferNormal(imageLoad(RESTIR_DI_GBUFFER_NORMAL, randNeighborPixel).xyz);
 
 			float neighborDepth = FetchDepthTex(randNeighborPixel);
-			if(neighborDepth == 1.0f) 
+			if(neighborDepth > 0.99999f)
 			{
 				neighborNumStreamSamples[j] = 0;
 				continue;

@@ -3,7 +3,6 @@
 #include "Component.h"
 #include "Core/Math/BoundingBox.h"
 #include "Core/Math/Math.h"
-#include "Core/Serialize/Serializable.h"
 #include "Function/Global/Definations.h"
 #include "Function/Render/RenderResource/RenderStructs.h"
 
@@ -33,6 +32,8 @@ public:
 	inline bool CastShadow() const				   			 		{ return castShadow; }
 	inline bool Enable() const					    				{ return enable; }
     inline Vec3 Front() const                                                       { return front; }   // b-2: NRD SIGMA lightDirection用（NRD需求=指向光源方向，调用侧取负）
+    inline Vec3 GetColor() const                                                    { return color; }   // 编辑UI读（12-07 WORLD段）
+    inline float GetIntensity() const                                               { return intencity; }
 
 private:
 	Vec3 color = Vec3::Ones();
@@ -53,16 +54,5 @@ private:
 
 	void UpdateLightInfo();
 
-private:
-    BeginSerailize()
-    SerailizeBaseClass(Component)
-    SerailizeEntry(color)
-	SerailizeEntry(castShadow)
-	SerailizeEntry(enable)
-    SerailizeEntry(intencity)
-    SerailizeEntry(fogScattering)
-    EndSerailize
-
-	EnableComponentEditourUI()
 	friend class RenderLightManager;
 };

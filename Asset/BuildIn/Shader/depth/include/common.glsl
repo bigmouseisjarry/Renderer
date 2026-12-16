@@ -10,6 +10,5 @@
 #include "../../include/light.glsl"
 #include "../../include/reprojection.glsl"
 #include "../../include/gizmo.glsl"
-#include "../../include/surface_cache.glsl"
 
 

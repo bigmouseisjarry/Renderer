@@ -17,6 +17,32 @@
 
 // 诊断日志：全局帧序号（仅enable_debug_output时递增——跨两个帧槽编译器实例关联日志用，
 // 主线程逐帧串行访问；worker录制期的[Rec]日志只读它，写入发生在派发之前）
+// stage类归并（与VulkanUtil::ResourceStateToAccessFlags+AccessFlagsToPipelineStageFlags的推导同源——
+// 审计在RDG层复刻类表，改RHI侧映射须同步此处；syncval的语义=stage类掩码比较，非态枚举比较）
+enum AuditStageClass : uint32_t
+{
+    ASC_TRANSFER = 1u << 0, ASC_COLOR = 1u << 1, ASC_DS = 1u << 2, ASC_SHADER = 1u << 3,
+    ASC_VERTEX = 1u << 4, ASC_INDIRECT = 1u << 5, ASC_AS = 1u << 6,
+};
+static uint32_t audit_stage_class(RHIResourceState s)
+{
+    switch (s)
+    {
+        case RESOURCE_STATE_TRANSFER_SRC:
+        case RESOURCE_STATE_TRANSFER_DST:   return ASC_TRANSFER;
+        case RESOURCE_STATE_COLOR_ATTACHMENT:  return ASC_COLOR;
+        case RESOURCE_STATE_DEPTH_STENCIL_ATTACHMENT: return ASC_DS;
+        case RESOURCE_STATE_UNORDERED_ACCESS:
+        case RESOURCE_STATE_SHADER_RESOURCE:   return ASC_SHADER;
+        case RESOURCE_STATE_INDEX_BUFFER:
+        case RESOURCE_STATE_VERTEX_BUFFER:     return ASC_VERTEX;
+        case RESOURCE_STATE_INDIRECT_ARGUMENT: return ASC_INDIRECT;
+        case RESOURCE_STATE_ACCELERATION_STRUCTURE: return ASC_AS;
+        default:                               return ASC_SHADER;   // COMMON/UNDEFINED=保守全shader
+    }
+}
+
+
 static uint32_t s_debugFrameSeq = 0;
 
 PassExecutionPhase::PassExecutionPhase(
@@ -246,14 +272,21 @@ void PassExecutionPhase::split_submit_batches(PerFrameCommonResourceRef executor
         //   任一wait(T,v)满足v>waitedMax[T]则开批发wait：跨队列的提交序不蕴含执行序，
         //   等不过=读到未写完的数据。本队列时间线同样适用此判据——批头已等过的own值其signal
         //   必在更早批（值≤已等值<本批任何signal，B单调），不会命中规则③的同批自等
+        // 支配升级为{值,stage类}双判据——值≤已等值但stage类未被已实发wait的
+        //   掩码覆盖时（episodic形态：copy的TRANSFER读被前面COLOR|COMPUTE掩码的wait值支配）
+        //   仍须开批发自己的wait（其usages含生产者stage→信号量掩码补全）。类表与审计③同源
         std::unordered_map<const void*, uint64_t> waitedMax;
-        auto foldNodeWaits = [&waitedMax](const RDGSyncNode* node)
+        std::unordered_map<const void*, uint32_t> waitedClasses;
+        auto foldNodeWaits = [&waitedMax, &waitedClasses](const RDGSyncNode* node)
         {
             if (node == nullptr) return;
             for (const RDGSyncNode::WaitEntry& wait : node->waits)
             {
                 uint64_t& slot = waitedMax[wait.timeline.get()];
                 slot = std::max(slot, wait.value);
+                uint32_t& cls = waitedClasses[wait.timeline.get()];
+                for (const auto& [state, frequency] : wait.usages)
+                    cls |= audit_stage_class(state);
             }
         };
 
@@ -288,7 +321,16 @@ void PassExecutionPhase::split_submit_batches(PerFrameCommonResourceRef executor
                         for (const RDGSyncNode::WaitEntry& wait : node->waits)
                         {
                             auto it = waitedMax.find(wait.timeline.get());
-                            if (it == waitedMax.end() || wait.value > it->second)
+                            const uint32_t maxCls = waitedClasses.count(wait.timeline.get()) ? waitedClasses.at(wait.timeline.get()) : 0;
+                            const uint32_t waitCls = [&wait]()
+                            {
+                                uint32_t c = 0;
+                                for (const auto& [state, frequency] : wait.usages) c |= audit_stage_class(state);
+                                return c;
+                            }();
+                            const bool dominated = (it != waitedMax.end() && wait.value <= it->second) &&
+                                (waitCls & ~maxCls) == 0;   // 值覆盖+类覆盖双判据（类缺口=掩码洞，不能支配）
+                            if (!dominated)
                             {
                                 mustOpen = true;
                                 reason = (wait.timeline == executor->queueSlots[q].timeline) ? "guard-own-timeline" : "guard-wait";
@@ -412,10 +454,15 @@ void PassExecutionPhase::split_submit_batches(PerFrameCommonResourceRef executor
             for (uint32_t b = 0; b < batches_[q].size(); b++)
             {
                 const StreamBatch& batch = batches_[q][b];
-                std::string range = batch.begin < batch.end
-                    ? "'" + std::string(stream.passes[batch.begin]->Name()) + "'..'" + stream.passes[batch.end - 1]->Name() + "'"
-                    : "(prologue-only)";
-                ENGINE_LOG_INFO("[StepB] q{} batch[{}] passes[{}..{}] {} open={}{}{}",
+                // AS依赖审计：全pass名单——定位"TLAS Update"与RT消费者各落哪个批次（首末名不够用）
+                std::string range = "(prologue-only)";
+                if (batch.begin < batch.end)
+                {
+                    range = "";
+                    for (uint32_t p = batch.begin; p < batch.end; p++)
+                        range += std::string(stream.passes[p]->Name()) + (p + 1 < batch.end ? "," : "");
+                }
+                ENGINE_LOG_INFO("[StepB] q{} batch[{}] passes[{}..{}] [{}] open={}{}{}",
                     q, b, batch.begin, batch.end - 1, range,
                     batch.openReason,
                     batch.serial ? " [serial]" : "", batch.hasPresent ? " [present]" : "");
@@ -454,6 +501,7 @@ void PassExecutionPhase::build_submit_plan(PerFrameCommonResourceRef executor)
         // 值级支配去重表（与Step B同构——Step B已保证批内wait全被批头覆盖，此处防重复wait条目）：
         // ≤已等值的wait被本队列提交序串行蕴含（时间线值单调，等过大值蕴含小值已满足）——不发
         std::unordered_map<RHISemaphoreRef, uint64_t> waitedMax;
+        std::unordered_map<RHISemaphoreRef, uint32_t> emittedClasses;   // ★已实发wait掩码的stage类并集
         // 同时间线已发signal的运行最大值：批signal=前缀max。悬空起点的signal分配于走查中段、
         // 可能大于owner队列早段pass的分配值——批间取前缀max并只发"有新增"的批，保证同时间线
         // signal按提交序严格递增且无重复（规则①）；批内小值不实发，等待它们被更大值蕴含满足
@@ -519,13 +567,21 @@ void PassExecutionPhase::build_submit_plan(PerFrameCommonResourceRef executor)
             }
 #endif
 
-            // waits：值级支配去重后发射。：waitUsages=批内贡献者(state,frequency)
-            // 并集→后端逐对展开精确stage掩码；unknown(悬空种子贡献)或空集→waitState=UNDEFINED宽展开旧路
+            // waits：★11-30 WAR案终修——值+stage类双判据发射。信号量wait的stageMask只覆盖
+            // 掩码内的stage：本批命令的TRANSFER-stage依赖若被值支配吞掉（前面批的掩码只有
+            // COLOR|COMPUTE），本批的布局转换/TRANSFER命令裸奔（episodic WAR 10×根因；
+            // 窗口帧实测：gbuffer批waits[0]、覆盖值v≥触达v但类仅SHADER缺TRANSFER）。
+            // 值被支配但带来新stage类的wait仍须发射（同时间线多条wait合法，各自掩码各自排序）
             for (auto& [timeline, bw] : batchWaits)
             {
                 uint64_t& maxWaited = waitedMax[timeline];
-                if (bw.value <= maxWaited) continue;
-                maxWaited = bw.value;
+                uint32_t& emittedCls = emittedClasses[timeline];
+                uint32_t bwCls = 0;
+                for (const auto& [state, frequency] : bw.usages) bwCls |= audit_stage_class(state);
+                const bool needsEmit = bw.unknown || bw.value > maxWaited || (bwCls & ~emittedCls) != 0;
+                if (!needsEmit) continue;   // 完全支配：值与stage类均已被先前wait覆盖
+                maxWaited = std::max(maxWaited, bw.value);
+                emittedCls |= bwCls;
                 RHISemaphoreWaitInfo wait{};
                 wait.semaphore = timeline;
                 wait.value = bw.value;
@@ -625,6 +681,11 @@ void PassExecutionPhase::build_submit_plan(PerFrameCommonResourceRef executor)
 
     recording_result_.total_submit_batches = static_cast<uint32_t>(plan.batches.size());
 
+    // 整帧提交计划跨队列wait全貌复查——调试期随
+    // enable_debug_output常开（episodic丢wait形态的确定性捕获），验证归零后定版归ENABLE_RDG_AUDIT
+    if (config_.enable_debug_output || ENABLE_RDG_AUDIT)
+        audit_plan_cross_queue_coverage(planQB, executor);
+
     // registry换代：import资源的同步记录（pendingSyncRecords_）由Phase 7走查期间写入，此处原子
     // 换代（merge语义见cross_frame_registry——未触键保留旧记录，族信息跨帧有效）
     cross_frame_registry_.commit_frame();
@@ -708,7 +769,17 @@ void PassExecutionPhase::build_submit_plan(PerFrameCommonResourceRef executor)
                     for (uint32_t s = 0; s < streams_.size(); s++)
                         if (executor->queueSlots[s].timeline == wait.semaphore) { srcQ = s; found = true; break; }
                     waits += (found ? "q" + std::to_string(srcQ) : "xf")
-                        + "(v" + std::to_string(wait.value) + ",st" + stateTag(wait.waitState) + ") ";
+                        + "(v" + std::to_string(wait.value) + ",st" + stateTag(wait.waitState);
+                    // AS依赖审计：waitUsages即后端展开stage掩码的贡献者（state枚举值:frequency位）——
+                    // stWIDE不再是"宽掩码"的同义词（533行恒置UNDEFINED，窄化信息全在usages里）
+                    if (!wait.waitUsages.empty())
+                    {
+                        waits += ",us[";
+                        for (const auto& usage : wait.waitUsages)
+                            waits += std::to_string(static_cast<int>(usage.state)) + ":" + std::to_string(usage.frequency) + " ";
+                        waits += "]";
+                    }
+                    waits += ") ";
                 }
             }
             std::string signals;
@@ -735,6 +806,138 @@ void PassExecutionPhase::build_submit_plan(PerFrameCommonResourceRef executor)
 }
 
 // Step D ////////////////////////////////////////////////////////////////////////
+
+// 审计③实现——整帧提交计划的跨队列wait全貌复查。
+// 独立重放模型（不信任生成期的wait推导）：按提交序走查plan，维护每队列对各队列时间线的
+// 覆盖前沿（信号量语义=wait(Q2,V)把Q2在V之前的全部提交排序到本批之后；前沿随批快照传递
+// =传递闭包）。对每个pass的每个资源触达：上一触达队列的信号值必须被本批（含前沿）覆盖，
+// 缺口=丢wait（WAR排查案的episodic形态：切批重组后gbuffer批waits[0]——本审计使其确定性捕获）。
+// 已知边界：仅帧内依赖（跨帧依赖由帧fence/registry种子承担，不在本审计域）；read-read无序合法跳过
+
+void PassExecutionPhase::audit_plan_cross_queue_coverage(const std::vector<std::pair<uint32_t, uint32_t>>& planQB, PerFrameCommonResourceRef executor)
+{
+    auto queueOfTimeline = [&](const RHISemaphoreRef& tl) -> int
+    {
+        for (uint32_t q : activeQueues_)
+            if (executor->queueSlots[q].timeline == tl) return static_cast<int>(q);
+        return -1;
+    };
+
+    // 每(q,b)的需求signal值=本批贡献值（成员pass的own signal请求max——未被运行钳制的真需求；
+    // 继承后继批信号值会虚高：未实发批的贡献≤当时running，任何≥running的前沿都已覆盖——
+    // 首版继承式产生成片"差1"误报，已废弃）
+    const uint32_t queueCount = static_cast<uint32_t>(streams_.size());
+    std::vector<std::vector<uint64_t>> effectiveSignal(queueCount);
+    for (uint32_t i = 0; i < planQB.size(); i++)
+    {
+        const auto [q, b] = planQB[i];
+        effectiveSignal[q].resize(batches_[q].size(), 0);
+        uint64_t contribution = 0;
+        const StreamBatch& batch = batches_[q][b];
+        for (uint32_t p = batch.begin; p < batch.end; p++)
+        {
+            if (const RDGSyncNode* node = barrier_generation_phase_.get_pass_sync_node(streams_[q].passes[p]))
+                if (node->signal.first == executor->queueSlots[q].timeline)
+                    contribution = std::max(contribution, node->signal.second);
+        }
+        effectiveSignal[q][b] = contribution;
+    }
+
+    // 重放状态：covered[q][q2]=q队列已同步覆盖的q2时间线值；frontierHistory按队列存(signal,前沿快照)
+    struct Coverage { uint64_t value = 0; uint32_t stageClasses = 0; };  // 值够但掩码缺TRANSFER类=未同步）
+    std::unordered_map<uint32_t, std::unordered_map<uint32_t, Coverage>> covered;
+    std::unordered_map<uint32_t, std::vector<std::pair<uint64_t, std::unordered_map<uint32_t, Coverage>>>> frontierHistory;
+    struct Touch { uint32_t queue = 0; uint64_t signal = 0; uint32_t stageClass = 0; bool write = false; };
+    std::unordered_map<const void*, Touch> lastTouch;
+
+    uint32_t failures = 0;
+    for (uint32_t planIdx = 0; planIdx < planQB.size(); planIdx++)
+    {
+        const auto [q, b] = planQB[planIdx];
+        const RHIQueueSubmitBatch& submit = executor->submitPlan.batches[planIdx];
+        const StreamBatch& batch = batches_[q][b];
+        if (batch.begin >= batch.end) continue;      // 空批（join/prologue）无触达
+
+        // ①wait→覆盖前沿（含传递闭包：本批wait的队列时间线值处，取对方队列前沿快照并入）
+        for (const auto& wait : submit.waits)
+        {
+            if (!wait.isTimeline) continue;
+            const int wq = queueOfTimeline(wait.semaphore);
+            if (wq < 0) continue;
+            const uint32_t wqU = static_cast<uint32_t>(wq);
+            Coverage& cur = covered[q][wqU];
+            if (wait.value > cur.value) { cur.value = wait.value; cur.stageClasses = 0; }
+            for (const auto& u : wait.waitUsages)
+                cur.stageClasses |= audit_stage_class(u.state);
+            auto hist = frontierHistory.find(wqU);
+            if (hist != frontierHistory.end())
+            {
+                for (auto rit = hist->second.rbegin(); rit != hist->second.rend(); ++rit)
+                {
+                    if (rit->first <= wait.value)
+                    {
+                        for (const auto& [q2, snap] : rit->second)
+                        {
+                            Coverage& dst = covered[q][q2];
+                            if (snap.value > dst.value) { dst.value = snap.value; dst.stageClasses = snap.stageClasses; }
+                            else if (snap.value == dst.value)
+                                dst.stageClasses |= snap.stageClasses;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // ②成员pass逐资源触达：跨队列上触的覆盖校验（同队列=提交序串行；读读=无序合法）
+        for (uint32_t p = batch.begin; p < batch.end; p++)
+        {
+            const RDGPassNodeRef pass = streams_[q].passes[p];
+            const PassResourceInfo* res_info = barrier_generation_phase_.get_resource_info(pass);
+            if (res_info == nullptr) continue;
+            for (const auto& access : res_info->resource_accesses)
+            {
+                if (access.resource == nullptr) continue;
+                auto found = lastTouch.find(&*access.resource);
+                if (found == lastTouch.end()) continue;
+                if (found->second.queue == q) continue;
+                if (access.access_type == EResourceAccessType::Read && !found->second.write) continue;
+                const Coverage got = covered[q].count(found->second.queue) ? covered[q].at(found->second.queue) : Coverage{};
+                const bool valueOK = got.value >= found->second.signal;
+                const bool stageOK = (got.stageClasses & found->second.stageClass) != 0;
+                if (!valueOK || !stageOK)
+                {
+                    failures++;
+                    ENGINE_LOG_WARN("[Audit3] 跨队列覆盖缺口(#{}): pass='{}' q{} 资源='{}' 上触=q{}@v{}(类{}) 本批覆盖=v{}(类{}) waits={} planIdx={} q{}b{}",
+                        failures, pass->Name(), q, access.resource->Name(),
+                        found->second.queue, found->second.signal, (int)found->second.stageClass,
+                        got.value, (int)got.stageClasses, submit.waits.size(), planIdx, q, b);
+                }
+            }
+        }
+
+        // ③批尾：触达落账（信号=本批有效值）+前沿快照（下批传递闭包用）
+        for (uint32_t p = batch.begin; p < batch.end; p++)
+        {
+            const RDGPassNodeRef pass = streams_[q].passes[p];
+            const PassResourceInfo* res_info = barrier_generation_phase_.get_resource_info(pass);
+            if (res_info == nullptr) continue;
+            // 触达记录用触达pass自己的node.signal（批贡献值=同批全体pass的max，
+            //   安到单个资源头上会把别的pass的高值算给本资源——误报族根因）
+            const uint64_t passSignal = barrier_generation_phase_.get_pass_sync_node(pass)
+                ? barrier_generation_phase_.get_pass_sync_node(pass)->signal.second : 0;
+            for (const auto& access : res_info->resource_accesses)
+            {
+                if (access.resource == nullptr) continue;
+                lastTouch[&*access.resource] = { q, passSignal, audit_stage_class(access.resource_state), access.access_type != EResourceAccessType::Read };
+            }
+        }
+        frontierHistory[q].emplace_back(effectiveSignal[q][b], covered[q]);
+    }
+
+    if (failures > 0)
+        ENGINE_LOG_WARN("[Audit3] 全帧复查完成：{} 处跨队列覆盖缺口（详见上行）", failures);
+}
 
 void PassExecutionPhase::record_all(RDGDependencyGraphRef graph, PerFrameCommonResourceRef executor)
 {
@@ -1077,8 +1280,9 @@ void PassExecutionPhase::execute_present_pass(RDGDependencyGraphRef graph, PerFr
     }
 
     // swapchain图像的手工屏障循环（pass内动态屏障，通用屏障由阶段7生成）
+    // 12-07实验：CopyTexture→BlitTexture（Final LDR改16F后格式转换拷贝，blit收口钳位；blit与copy同用TRANSFER布局=屏障循环原样有效）
     command->TextureBarrier({binding_phase_.get_texture(presentTexture), RESOURCE_STATE_PRESENT, RESOURCE_STATE_TRANSFER_DST});
-    command->CopyTexture(  binding_phase_.get_texture(texture), subresource,
+    command->BlitTexture(  binding_phase_.get_texture(texture), subresource,
                            binding_phase_.get_texture(presentTexture), {TEXTURE_ASPECT_COLOR, 0, 0, 1});
     command->TextureBarrier({binding_phase_.get_texture(presentTexture), RESOURCE_STATE_TRANSFER_DST, RESOURCE_STATE_PRESENT});
 }
@@ -1157,6 +1361,12 @@ void PassExecutionPhase::execute_copy_pass(RDGDependencyGraphRef graph, PerFrame
             };
             command->TextureBarrier(barrier);
         }
+    }
+
+    if(textureFrom != nullptr && bufferTo != nullptr)   // 纹理→host可见buffer回读（原仅buffer→buffer与tex→tex两分支）
+    {
+        command->CopyTextureToBuffer( binding_phase_.get_texture(textureFrom), fromSubresource,
+                                      binding_phase_.get_buffer(bufferTo), offsetTo);
     }
 }
 

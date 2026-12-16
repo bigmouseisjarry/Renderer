@@ -167,6 +167,19 @@ void PassInfoAnalysis::extract_resource_info(RDGPassNodeRef pass, PassResourceIn
         else
             access_info.access_type = EResourceAccessType::Read;
 
+        // buffer范围——默认值展开站（与纹理子资源count=0→全量同构）：size=0→offset至buffer末尾。
+        // 展开写回边（幂等），下游（Phase 7区间tracker/屏障发射）直读真值不再兜底。
+        // 消费端语义核对：描述符bufferRange=0=VK_WHOLE_SIZE、屏障size=0=VK_WHOLE_SIZE，
+        // 展开为显式全量与两者等价；copy路径恒显式尺寸不受影响
+        if (edge->size == 0)
+        {
+            const uint64_t full = buffer->get_size() > edge->offset
+                ? buffer->get_size() - edge->offset : 0;
+            if (full > UINT32_MAX)
+                ENGINE_LOG_WARN("Buffer '{}' size {} exceeds uint32 range, truncating edge normalization!",
+                    buffer->Name().c_str(), buffer->get_size());
+            edge->size = static_cast<uint32_t>(std::min<uint64_t>(full, UINT32_MAX));
+        }
         access_info.buffer_from = edge->offset;
         access_info.buffer_to = edge->offset + edge->size;
 

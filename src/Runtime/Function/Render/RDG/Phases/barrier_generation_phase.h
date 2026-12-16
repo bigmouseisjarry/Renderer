@@ -102,7 +102,8 @@ struct BarrierGenerationConfig
 
 // 阶段 7: 屏障生成阶段
 //
-// 每资源一个 subresource 级状态跟踪器（纹理按 mipLevels*arrayLayers 展开），
+// 每资源一个 subresource 级状态跟踪器（纹理按 mipLevels*arrayLayers 展开；buffer按字节区间列展开，
+// 帧首initState/registry区间种子、访问逐步雕刻——imported终态含区间回写registry，与纹理同规），
 // 初始状态 = imported 声明的 initState / created 资源的池化跨帧状态（阶段6分配结果），
 // 按 Phase 2 拓扑序遍历每个pass的 resource_accesses 生成转移屏障：
 //   先处理非output访问（屏障在pass之前发射），再处理output访问（屏障在pass之后发射），
@@ -135,6 +136,8 @@ public:
 
     // 下游查询：pass的同步节点（无键即无资源访问；屏障批次在node->batches，无屏障即空）
     const RDGSyncNode* get_pass_sync_node(RDGPassNodeRef pass) const;
+    // 审计③（跨队列wait全貌复查）数据源：pass的逐资源访问表（Phase 8计划重放用）
+    const PassResourceInfo* get_resource_info(RDGPassNodeRef pass) const { return pass_info_analysis_.get_resource_info(pass); }
     const std::unordered_map<uint32_t, RDGSyncNode>& get_dangling_starts() const { return result_.dangling_starts; }
     // 资源本帧的最终状态（tracker终态）——Phase 8归还池时记录此值而非边声明状态：
     // 池化跨帧状态必须与GPU实际布局一致，否则下一帧initState错→漏屏障→layout错位
@@ -187,12 +190,24 @@ private:
         inline size_t index(uint32_t mip, uint32_t layer) const { return static_cast<size_t>(mip) * array_layers + layer; }
     };
 
-    // buffer状态跟踪器
+    // buffer区间状态片段：[from,to)字节区间×(state,frequency)——纹理states[]逐子资源展开的buffer同构物
+    // （buffer"子资源"=字节区间）。区间列恒有序/互斥/覆盖全buffer（末段to==buffer_size）/
+    // 相邻同(state,frequency)已合并
+    struct BufferRangeState
+    {
+        uint32_t from = 0;
+        uint32_t to = 0;
+        RHIResourceState state = RESOURCE_STATE_UNDEFINED;
+        uint32_t frequency = SHADER_FREQUENCY_ALL;
+    };
+
+    // buffer状态跟踪器（区间化）：帧首单段initState/registry区间种子，访问逐步雕刻。
+    // 与纹理tracker同构升级——旧单态量读不到混合区间，且终态不入registry（跨帧AS WAW缺口病根）
     struct BufferStateTracker
     {
         RDGPassNodeRef last_pass = nullptr;
-        RHIResourceState state;
-        uint32_t state_frequency = SHADER_FREQUENCY_ALL;    // 频率账本（S6）：同TextureStateTracker::state_frequencies
+        uint32_t buffer_size = 0;               // 区间覆盖上界
+        std::vector<BufferRangeState> ranges;   // 恒非空（≥1段）
 
         // —— 时间线双signal模型：与纹理同构；族跟随末触pass（sync_queue，1:1），
         // 无所有权概念→无悬空起点/无release-acquire ——
@@ -211,6 +226,23 @@ private:
     // 全齐短路→整范围单组单矩形（常规路径条数与旧整范围路径一致）；混合→行扫描+竖向融合
     std::vector<TextureSubrangeGroup> compute_texture_subrange_groups(
         const TextureStateTracker& tracker, const ResourceAccessInfo& access) const;
+
+    // —— buffer区间分组（纹理子范围分组的1D同构物）——
+    // 访问范围∩区间列→(state,frequency)等价类连续段，每段=一个发射单位{from,to}。
+    // 单段tracker（常规路径）恒塌缩为1段整范围——屏障条数与旧单态路径逐字节一致
+    struct BufferSubrangeGroup
+    {
+        RHIResourceState state = RESOURCE_STATE_UNDEFINED;
+        uint32_t frequency = SHADER_FREQUENCY_ALL;
+        uint32_t from = 0;
+        uint32_t to = 0;
+    };
+    std::vector<BufferSubrangeGroup> compute_buffer_subrange_groups(
+        const BufferStateTracker& tracker, const ResourceAccessInfo& access) const;
+    // 区间雕刻：把[buffer_from,buffer_to)改写为新(state,frequency)（同pass多access频率OR账本/
+    // 跨pass覆盖——与纹理逐子资源赋值同规则），接缝相邻同(state,frequency)合并
+    static void carve_buffer_range(BufferStateTracker& tracker, const ResourceAccessInfo& access,
+        RHIResourceState state, uint32_t frequency, bool merge_frequency);
 
 private:
     BarrierGenerationConfig config_;

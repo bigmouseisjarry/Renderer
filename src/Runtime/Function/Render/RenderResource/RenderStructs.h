@@ -76,27 +76,43 @@ struct CameraInfo
 
 };
 
-struct ObjectInfo
+// ★A/B双层记账（12-09 对齐UE GPUScene两级行：A=FPrimitiveSceneData / B=FInstanceSceneData）
+// A=组件行（每组件1行：公摊数据+实例区间地址票）/ B=实例行（每实例1行恒存在——单摆放组件=N=1退化形态）
+// primitiveInstanceID 语义=B行号（实例号）；单实例物分配时A/B各占一行，语义与旧图元号连续
+// 帧首剔除链重建刀1：B行瘦身为 model+componentIndex（prevModel→A行prevBase推导/球→资产局部球推导/
+// overrideBase→走A行间接/box·modelScale·debugData死）；A行=组件级寻址枢纽（钥匙1+表1票）
+
+// A账本：组件行
+struct PrimitiveRow
 {
-    Mat4 model;
-    Mat4 prevModel;                 //前一帧的model矩阵
-    Mat4 invModel;
-
-    uint32_t animationID;           //动画索引
-    uint32_t materialID;            //材质索引
-    uint32_t vertexID;
-    uint32_t indexID;  
-    uint32_t meshCardID;            //card索引起始值
-    uint32_t _padding[3];           
-    
-    BoundingSphere sphere;          //包围球，本地空间
-    BoundingBox box;                //包围盒，本地空间
-    Vec4 localScale;                //缩放值，物体可能带有从局部坐标到local的变换
-    Vec4 modelScale;
-
-    Vec4 debugData;                 //仅debug使用
-
+    Mat4 baseTransform;             // 组件基准变换（实例world=local×base；单摆放组件=其世界变换）
+    Mat4 prevBaseTransform;         // ★上帧基变换：prevWorld=此×B行model（替代B行prevModel；静态摆放下正确）
+                                    // （overrideBase已随刀5退役：材质解析改道表1/表2两本账）
+    uint32_t animationID;           // 保留位（当前恒0零读者；动画回归时落A——组件级属性）
+    uint32_t instanceOffset;        // ★地址票：本组件B行区间基址
+    uint32_t numInstances;          // ★地址票：区间长度（ISM=N，普通组件=1）
+    BoundingSphere sphere;          // 资产局部包围球（刀1语义改：逐实例球由C推导=此×world；B行不再存副本）
+    BoundingBox box;                // 资产局部包围盒（同上语义；GPU读者已删——新C只用球）
+    Vec4 debugData;                 // debug
+    uint32_t naniteResourceEntry;   // ★钥匙1：nanite资源入口（0xFFFFFFFF=传统组件=路由位；刀5走树入口）
+    uint32_t binTableOffset;        // ★表1票：判决块在RRM缓冲起点（刀2启用；注册期定终身不变）
+    uint32_t meshPassMask;          // ★表1票：有效pass栏位掩码（快筛用；寻址不依赖）
+    uint32_t sectionCount;          // ★表1票：段数（传统遍历边界/nanite段根循环边界）
+    // ★RT票据化刀：RT卡映射（0xFFFFFFFF=无RT表示=不参RT票据）——nanite组件OnUpdate写=model.GetClusterWritebackRow()
+    //（异步RT注册未定=INVALID→C层bit1过滤跳过，下帧自愈=UE"几何未就绪→skip"同位）；
+    // 原RegisterNaniteCutCard每帧注册流/cutRegRanges表（b128）随刀退役——映射落A行=一次性事实非每帧流
+    uint32_t rtCard = 0xFFFFFFFFu;  // NSDMI=INVALID：ISM/Skybox/componentRow={}默认出生即不参RT（防rtCard=0误路由卡0）
 };
+
+// B账本：实例行（primitiveInstanceID 所指）
+struct PrimitiveInstanceRow
+{
+    Mat4 model;                     // 世界变换（=local×A.baseTransform，上传侧合成）
+    uint32_t primitiveIndex;        // ★反查A行钥匙（票据携带A行号前的寻址枢纽）
+};
+
+// ObjectStorePage单缓冲双账本页已拆（12-12拆分刀）：B=primitiveInstanceBuffers/GLSL PRIMITIVE_INSTANCES.instances、
+// A=primitiveBuffers/GLSL COMPONENTS.components——A/B容量与生命周期解耦+runtime化前置
 
 struct VertexInfo
 {
@@ -278,7 +294,23 @@ struct GizmoSphereInfo
 
 };
 
-struct GizmoLineInfo 
+// v2RT记录行=SBT record的payload体（与rchit的shaderRecordEXT块逐字段对齐）
+// 收集制：RenderRayTraceManager按收集序append行段（摊平模型每Section一行），基行=段首行号写进instance的
+// shaderBindingTableOffset；行0恒为哨兵（全0xFFFFFFFF，cluster过渡态legacy分流）。
+// 行内容：模型级buffer对钥匙+Section的IB窗口起点（修primitiveID=Section局部号bug：全局三角=firstIndex+prim*3）+段材质
+struct RTRecordRow
+{
+    uint32_t vertexID;              //模型级VB钥匙（VertexStream表下标）
+    uint32_t indexID;               //模型级IB钥匙（bindless INDICES下标）
+    uint32_t firstIndex;            //Section在模型合并IB内的起始索引
+    uint32_t materialID;            //段材质（GPU材质池下标；收集时按组件材质解析）
+};
+static_assert(sizeof(RTRecordRow) == 16, "RTRecordRow must match rchit shaderRecordEXT block layout");
+
+// 行0=首个真实记录行；recordRowBuffer保持0xFF初始化=
+//   未写行防御，ray_query侧FF路由到防御性miss）
+
+struct GizmoLineInfo
 {
     Vec3 from;
     float _padding0;
@@ -317,46 +349,6 @@ struct MeshClusterInfo
 
 };
 
-struct MeshClusterGroupInfo
-{
-    // 该 group 包含的 cluster 的全局索引数组
-    uint32_t clusterID[CLUSTER_GROUP_SIZE]; 
-
-    uint32_t clusterSize;
-    float parentLodError;  
-    uint32_t mipLevel;
-    float _padding;
-
-    BoundingSphere sphere;
-    
-};
-
-struct MeshCardInfo     // 单个Card的全部信息
-{
-	Vec3 viewPosition;          // 物体空间相机位置
-	float _padding0;
-	Vec3 viewExtent;            // 相机空间的包围盒尺寸
-	float _padding1;
-    Vec3 scale;                 // 物体空间缩放
-    float _padding2;
-
-	Mat4 view;
-    Mat4 proj;
-    Mat4 viewProj;
-    Mat4 invView;
-    Mat4 invProj;
-
-	UVec2 atlasOffset = UVec2::Zero();      // 在surface cache中实际用到的尺寸范围，也是光栅化的范围
-	UVec2 atlasExtent = UVec2::Zero();      // 内部不再有padding，尺寸也不对齐tile
-
-    UVec2 sampleAtlasOffset = UVec2::Zero();    // 当存在尺寸变换时，光栅化和光照计算的任务会在新的范围计算
-	UVec2 sampleAtlasExtent = UVec2::Zero();    // 但采样数据还是先保持旧范围（避免更新延迟导致短暂变黑），直到光照计算一次后再更新
-
-};
-
-// 存储每个card最后在GPU端被使用的帧数，每帧回读来决定本帧的更新优先级
-using MeshCardReadBack = std::array<int32_t, MAX_PER_FRAME_OBJECT_SIZE * 6>;
-
 // typedef struct AnimatedTransformInfo 
 // {
 //     Mat4 transform[200];
@@ -364,110 +356,180 @@ using MeshCardReadBack = std::array<int32_t, MAX_PER_FRAME_OBJECT_SIZE * 6>;
 // } AnimatedTransformInfo;
 
 
-// /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-struct IndirectSetting
+//Mesh Dgc Draw（★12-15词表刀：Indirect→Dgc——DGC间接绘制域类型族根）///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+struct MeshDgcMeta
 {
-    uint32_t processSize = 0;               // 本轮需要处理的全部batch/cluster/cluster group数目
-    uint32_t pipelineStateSize = 0;         // 本轮处理的不同管线状态的数目
-    uint32_t _padding0[2];
-
-    uint32_t drawSize = 0;                  // 通过culling实际需要绘制的数目，由GPU端计算写入
-    uint32_t frustumCull = 0;               // 视锥剔除数目，由GPU端计算写入
-    uint32_t occlusionCull = 0;             // 遮蔽剔除数目，由GPU端计算写入
-    uint32_t _padding1;
+    uint32_t _reserved[7];                  // ★12-14扩充池：原processSize/drawSize/frustumCull/occlusionCull刀4遗物收编
+                                            //   （GPU零写者，"由GPU端计算写入"系谎话注释）；后续rejected/ticketsIn等统计逐位
+                                            //   领用，两侧同构；字节偏移与旧布局逐位相同=零功能漂移
+    uint32_t execCount = 0;                 // GPU原子可见行数（emit_draw.comp逐Section累加；Execute的sequenceCount源=
+                                            //   MeshPass.cpp offsetof此字段；CPU commit期清零；offset 28冻结约定）
 
 };
 
-// 下面的全部间接绘制都包括两个缓冲：
-// 1. 存储提交给GPU剔除的，待绘制的全部几何的索引信息，以及一些统计信息
-// 2. 存储经过GPU剔除处理后的，所有的间接绘制指令（以及cluster的对应索引）
-// 此外object，cluster和cluster group各自还有独立的缓冲以存储信息；经剔除后最终需要绘制的cluster所需的索引信息也有一个全局缓冲
-
-//Indirect Mesh Draw///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-struct IndirectMeshDrawInfo
+// 行组
+// case A段64B行=文法token布局（驱动消费；GLSL侧MeshDrawRow同构）——
+// [EXECUTION_SET@0(4B)][PUSH_CONSTANT@4(16B钥匙)][INDEX_BUFFER@24(官方VkBindIndexBufferIndirectCommandEXT
+// =地址8B+size(u32)4B+indexType(u32)4B=16B流消费)][INDIRECT_INDEXED_DRAW@40(20B)]。
+// 写者=GPU culling（可见物体展开；instanceCount播种1）——CPU不再写行。
+// （INDEX_BUFFER token流消费=地址+size(u32)+indexType三字段——裸地址时代驱动把后8B当
+// {size,indexType}读→绑定范围截断→越界取索引→健壮性丢弃→零像素；size高半槽=0被当
+// UINT16→16位步长取索引→三角形全乱）
+struct MeshDgcDrawRow
 {
-    uint32_t objectID = 0;			        // 物体的实例索引
-    uint32_t commandID = 0;				    // 使用的间接绘制指令的下标
-
+    uint32_t pipelineIndex;     // @0  执行集下标
+    uint32_t pushVertexID;      // @4  push钥匙：VERTICES槽（PUSH_CONSTANT updateRange{VERTEX,0,16}）
+    uint32_t pushIndexID;       // @8  INDICES槽
+    uint32_t pushPrimitiveInstanceID;   // @12 B行号（PrimitiveInstance账本钥匙）
+    uint32_t pushPad;           // @16 push块第4槽（恒0，对齐16B）
+    uint32_t pushPad2;          // @20 pad——ibAddress 8对齐（device address读取口径）
+    uint32_t ibAddressLo;       // @24 模型合并IB设备地址（lo）
+    uint32_t ibAddressHi;       // @28（hi）
+    uint32_t ibSize;            // @32 绑定范围字节（整IB=旧路径WHOLE同款，覆盖firstIndex取数窗口；
+                                //     官方VkBindIndexBufferIndirectCommandEXT=addr8+size(u32)4+indexType4=16B）
+    uint32_t ibIndexType;       // @36 VkIndexType载荷（=1=UINT32；旧版此处误放size高半=0
+                                //     →驱动按UINT16步长取索引→三角形全乱=有像素但完全错误绘制）
+    uint32_t indexCount;        // @40 Section三角形数×3
+    uint32_t instanceCount;     // @44 CPU播种1，剔除单向归零（旧命令同款）
+    uint32_t firstIndex;        // @48 Section在模型合并IB内的窗口
+    uint32_t vertexOffset;      // @52 恒0（顶点拉取）
+    uint32_t firstInstance;     // @56 材质id载荷（shader白嫖gl_InstanceIndex）
+    uint32_t tailPad;           // @60 pad到64B（保各行ibAddress恒8对齐）
 };
 
-struct IndirectMeshDrawDatas        // 提交给GPU的待剔除信息
+struct MeshDgcDrawStream
 {
-    IndirectSetting setting;
-
-    IndirectMeshDrawInfo draws[MAX_PER_FRAME_OBJECT_SIZE];	    
-
+    MeshDgcDrawRow rows[MAX_PER_FRAME_PRIMITIVE_INSTANCE_SIZE];
 };
 
-struct IndirectMeshDrawCommands     // 提交给GPU的间接绘制指令信息，被剔除的资源会置instanceCount为零；
-{                                           // 整个buffer再给mesh pass调用绘制
-    RHIIndirectCommand commands[MAX_PER_FRAME_OBJECT_SIZE];
 
-}; 
+//Cluster Dgc Draw（★12-15词表刀：Indirect→Dgc）///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-//Indirect Cluster Draw///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-struct IndirectClusterDrawInfo       // 此处是提交给GPU进行剔除的数据，在cluster的剔除完成后还会重新构建一个全局缓冲GlobalClusterDrawInfos存实际绘制的信息
+// count=原始计数（traversal原子累加，可超档——诊断/看门狗源）；
+// execCount=capped计数（=min(count,MAX_DGC_SEQUENCE_CAP)，Execute的sequenceCount源，offset 4；
+// 16B对齐，GLSL侧CLUSTER_DGC_META块内联同构；12-13类型名统一刀去Batch=成员词根Meta同构）
+struct ClusterDgcMeta
 {
-    uint32_t objectID = 0;                  // 每个cluster对应的物体的实例索引
-    uint32_t clusterID = 0;                 // 对cluster的索引
-    uint32_t commandID = 0;				    // 使用的间接绘制指令的下标，其实也是管线状态下标
-    uint32_t _padding;
-
+    uint32_t count;
+    uint32_t execCount;
+    uint32_t pad[2];
 };
 
-struct MeshClusterDrawInfo
-{
-    uint32_t objectID = 0;                  // 每个cluster对应的物体的实例索引
-    uint32_t clusterID = 0;                 // 对cluster的索引
+// NaniteCutRegRange已随RT票据化刀退役（12-16）：注册流/cutRegRanges表（b128）双亡——卡映射收拢
+// A行rtCard字段（一次性事实非每帧流），票据源=C层RT视图票据窗（RT_CULL_VIEW_ID）
 
+// ===== 帧首剔除链刀2：配方表条目（桶号=表2下标）=====
+// 传统合成CS：票据×表1→桶→本配方→64B行全字段；nanite合成：桶→materialID（IB域零值——簇拉取顶点，簇管线走pass常量）
+// 填写者=循环2（每帧重建自愈）；静态性=资产段结构（v1材质静态→内容恒定）
+// push钥匙三件{vertexID,indexID,primitiveInstanceID}：前两件住本配方（bindless取数），primitiveInstanceID=票据现场
+struct BinRecipe
+{
+    uint32_t execSet;               // 管线索引（pass管线池下标；刀5：nanite配方=簇管线执行集——traversal行@0直取）
+    uint32_t materialID;            // 材质池下标（两侧共用→firstInstance载荷/旁表）
+    uint32_t vertexID;              // push钥匙：VERTICES槽（bindless顶点取数）
+    uint32_t indexID;               // push钥匙：INDICES槽
+    uint64_t ibAddr;                // ┐传统配方（资产IB缓冲设备地址；nanite条目
+    uint32_t ibSize;                // │ 全零——未来fallback段填粗模IB，字段天然预留）
+    uint32_t indexType;             // │ 1=VK_INDEX_TYPE_UINT32
+    uint32_t indexCount;            // │
+    uint32_t firstIndex;            // │
+    uint32_t vertexOffset;          // ┘ 恒0（现行口径）
+    uint32_t _padding[1];           // 44+4=48B（structured buffer stride对齐）
+};
+static_assert(sizeof(BinRecipe) == 48, "BinRecipe必须48B——GLSL侧stride同构");
+
+
+struct PrimitiveCullEntry
+{
+    uint32_t primitiveID;   // A行号（C读A行实例区间+资产局部球）
+    uint32_t flags;         // bit0=forceVisible（sky域恒可见绕视锥/遮挡测试；设计=新实例默认可见v1无特例）
+};
+static_assert(sizeof(PrimitiveCullEntry) == 8, "PrimitiveCullEntry必须8B——GLSL侧stride同构");
+
+// 元数据头（CPU每帧清零+烙count；计数器域=期2视图化per-view数组——GPU原子按viewId累加，回读=上帧统计）
+struct PrimitiveCullMeta
+{
+    uint32_t primitiveCount = 0;            // 本帧参测primitive数（=派发工作组数；视图不变）
+    uint32_t primitiveInstanceCount = 0;    // ΣnumInstances（CPU侧对账基线；视图不变）
+    uint32_t ticketCount[MAX_VIEWS_PER_FRAME] = {};     // per-view：GPU原子可见票据数（CPU帧首清零）
+    uint32_t frustumFail[MAX_VIEWS_PER_FRAME] = {};     // per-view：视锥拒绝数（forceVisible不计）
+    uint32_t occlusionFail[MAX_VIEWS_PER_FRAME] = {};   // per-view：遮挡拒绝数（forceVisible不计）
+};
+static_assert(sizeof(PrimitiveCullMeta) == 8 + 12 * MAX_VIEWS_PER_FRAME, "PrimitiveCullMeta必须1544B——GLSL侧同构");
+
+// ===== ★期2多视图：剔除视图注册表行（UE FPackedView职责子集——视锥/相机基础/LOD刻度/票据窗）=====
+// 消费者=C实例剔除+簇级走树（视锥/遮挡/LOD测试输入，替换CAMERA硬编码=单视图退化形退役）+票据窗分址。
+// UE对照：FPackedView矩阵载荷（NaniteShared.h:59）+全管线一个HZB+阴影视图HZB=nullptr纯视锥
+// （InstanceCullingContext.h:102/ShadowSetup.cpp:2695）+SetCullingViewOverrides（LOD判据借主视图）；
+// 我们直带Frustum六平面（intersection.glsl FrustumIntersectSphere直喂）+lodScale CPU烙定
+struct ViewDataRow
+{
+    Frustum frustum;        // 96B 六平面（CameraInfo.frustum直拷；GLSL vec4 planes[6]同构）
+    Mat4 view;              // 64B（OcclusionCull直喂）
+    Mat4 proj;              // 64B（OcclusionCull直喂）
+    Vec4 pos;               // xyz=eye（簇LOD ProjectedEdgeScaleMin+遮挡测试）
+    Vec4 front;             // xyz=forward（ProjectedEdgeScaleMin视距轴）
+    float near;
+    float lodScale;         // 0.5×|proj[1][1]|×屏高/maxPixelsPerEdge（CPU烙定；阴影视图拷主视图=UE SetCullingViewOverrides同款）
+    uint32_t ticketBase;    // 票据窗基址（本视图票据段在CULL_TICKETS的下标基；主视图=0）
+    uint32_t ticketCap;     // 票据窗容量（饱和门=slot<cap尾部丢弃；主视图=B账本容量，阴影=TICKETS_PER_VIEW_SHADOW）
+    uint32_t flags;         // bit0=hasHZB（阴影=0→跳遮挡测试纯视锥）
+    uint32_t hzbIndex;      // DEPTH_PYRAMID元素（主视图=1；atlas路由预留，shader现恒读[1]）
+};
+static_assert(sizeof(ViewDataRow) == 288, "ViewDataRow必须288B——GLSL侧同构（域和280B尾补至16对齐=std430 array stride 288一致）");
+
+struct ViewRegistryBlock { ViewDataRow rows[MAX_VIEWS_PER_FRAME]; };
+
+// 票据窗分址（CPU烙行用；shader从行读base/cap=单一事实源）：视图0=主视图全额档，1..=阴影档
+constexpr uint32_t ViewTicketBase(uint32_t viewId)  { return viewId == 0 ? 0 : MAX_PER_FRAME_PRIMITIVE_INSTANCE_SIZE + (viewId - 1) * TICKETS_PER_VIEW_SHADOW; }
+constexpr uint32_t ViewTicketCap(uint32_t viewId)   { return viewId == 0 ? MAX_PER_FRAME_PRIMITIVE_INSTANCE_SIZE : TICKETS_PER_VIEW_SHADOW; }
+
+// 紧凑票据=剔除唯一产出（下游合成/走树派发的行钥匙；无序=atomicAdd发射序不定，消费侧无序消费）
+struct CullTicket { uint32_t primitiveInstanceID; uint32_t primitiveID; };
+static_assert(sizeof(CullTicket) == 8, "CullTicket必须8B——GLSL侧同构");
+
+// 票据流（GPU-only固定容量=★期2视图分段：主视图区[0,B账本容量)+127阴影区[base,cap)；
+// 分址函数=ViewTicketBase/ViewTicketCap（行内烙定）；饱和门在shader侧slot<view.ticketCap）
+struct CullTicketStream { CullTicket tickets[TICKET_STREAM_TOTAL]; };
+
+// ★RT票据化刀：RT视图=注册表行1（RT_CULL_VIEW_ID）——RT域接C层视图消费者（UE 5.8.4对照：
+// RT可见性位图独立于视锥SceneVisibility.cpp:912-917+culling mode默认Disabled
+// RayTracingInstanceCulling.cpp:22-30=全量保守即UE默认态）；双disable旗住行flags bit2/bit3=行自描述
+constexpr uint32_t RT_CULL_VIEW_ID = 1;
+
+// ===== 帧首剔除链刀5：nanite资产表行（RNM上传期烙死恒定；行号=A行.naniteResourceEntry真值）=====
+// roots=全局节点下标（走树种子；每根=每段，无跨段run）——b109瞬态名单的持久接替者
+struct NaniteAssetGpuRow
+{
+    uint32_t rootCount = 0;                                 // 段根数（=sectionCount）
+    uint32_t roots[MAX_SECTION_COUNT_PER_COMPONENT] = {};   // 全局节点下标；未用槽=0
+};
+static_assert(sizeof(NaniteAssetGpuRow) == 4 + 4 * MAX_SECTION_COUNT_PER_COMPONENT, "NaniteAssetGpuRow必须68B——GLSL侧stride同构");
+
+
+// 行组
+// 簇段stream行域（traversal写；单Execute覆盖全槽行域；行自描述=侧表12-13退役后钥匙住行内）
+// 行=32B，对齐文法token偏移：字节0=EXECUTION_SET(执行集下标) 字节4=材质id（★自由格，gen不读）；
+// 字节8起=VkDrawIndirectCommand{vertexCount@8,instanceCount@12,firstVertex@16,firstInstance@20}；
+// 字节24=B行号primitiveInstanceID（★自由格） 字节28=clusterID packed{page:16,clusterInPage:16}（★自由格）
+// firstInstance@20=rowSlot=vert自索引下标（b13只读视图pair[2*rowSlot+0/1]寻址）——合同降级：
+// 侧表时代它是跨表查询钥匙，如今仅行内寻址。
+// ★自由格纪律：gen文法只声明@0/@8-24五个token，@4/@24/@28驱动不碰——勿按[DRAW@0]惯性摆字段
+//（12-03哑火案=off-by-4前科；改动三格前先核CLUSTER_DGC_TOKENS）
+// （token偏移决定字段绝对字节，勿按[DRAW@0]惯性摆）
+struct ClusterDgcDrawRow
+{
+    uint32_t data[8];
 };
 
-struct IndirectClusterDrawDatas
+struct ClusterDgcDrawStream
 {
-    IndirectSetting setting;
-
-    IndirectClusterDrawInfo draws[MAX_PER_FRAME_CLUSTER_SIZE];	    // 待剔除的全部cluster信息，可能来自于CPU端初始化，也可能来自于group剔除时在GPU端添加
-                                                      
+    ClusterDgcDrawRow row[MAX_PER_FRAME_CLUSTER_SIZE];   // 全局行域（compaction紧凑槽[0,count)）
 };
 
-// typedef struct GlobalClusterDrawInfos
-// {
-//     MeshClusterDrawInfo clusters[MAX_PER_FRAME_CLUSTER_SIZE * MAX_SUPPORTED_MESH_PASS_COUNT];   // 剔除之后剩余的实际绘制使用的所有cluster，汇集到一个全局buffer里
 
-// } GlobalClusterDrawInfos;
 
-struct IndirectClusterDrawCommands			           
-{
-    RHIIndirectCommand command[MAX_PER_PASS_PIPELINE_STATE_COUNT];	// 间接绘制指令，每个不同的管线状态都需要一个命令
-    //uint32_t    vertexCount;		= CLUSTER_TRIANGLE_SIZE * 3
-    //uint32_t    instanceCount;	= 0，经GPU计算后更新为实际绘制数目
-    //uint32_t    firstVertex;		= 0
-    //uint32_t    firstInstance;	= 该管线状态下的全局起始cluster信息索引（上面的GlobalClusterDrawInfos），已考虑到最大cluster数目来计算偏移
-                                                        
-};
 
-//Indirect Cluster Group Draw///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-struct IndirectClusterGroupDrawInfo 
-{
-    uint32_t objectID = 0;                  // 每个cluster group对应的物体的实例索引
-    uint32_t clusterGroupID = 0;            // 对cluster group的索引
-    uint32_t commandID = 0;				    // 使用的间接绘制指令的下标，其实也是管线状态下标
-    uint32_t _padding;
-
-};
-
-struct IndirectClusterGroupDrawDatas
-{
-    IndirectSetting setting;
-
-    IndirectClusterGroupDrawInfo draws[MAX_PER_FRAME_CLUSTER_GROUP_SIZE];	    
-
-};
-
-// cluster group经过剔除处理后得到的是cluster的绘制信息，直接填在上面的DrawClusterBuffer里
 
 
 

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="ToyRenderer" type="win32"/>
+  <!-- DPI感知声明（12-07字体尺寸案）：GLFW默认自带、SDL3 3.4+已删hint=应用自理；
+       不声明则Windows对2048窗口做虚拟化缩放（字形实测36逻辑行vs NRD 12行=异常放大+发灰的根） -->
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings xmlns:ws2005="http://schemas.microsoft.com/SMP/2005/WindowsSettings">
+      <ws2005:dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</ws2005:dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>

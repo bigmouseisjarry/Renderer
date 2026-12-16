@@ -9,9 +9,6 @@
 #include "TryGetComponent.h"
 #include <memory>
 
-CEREAL_REGISTER_TYPE(CameraComponent)
-CEREAL_REGISTER_POLYMORPHIC_RELATION(Component, CameraComponent)
-
 void CameraComponent::OnInit()
 {
 	Component::OnInit();
@@ -47,7 +44,7 @@ void CameraComponent::InputMove(float deltaTime)
 	if(EngineContext::Input()->IsKeyDown(SDL_SCANCODE_LCTRL))			deltaPosition -= transformComponent->Up() * delta;
     transformComponent->Translate(deltaPosition);
 
-	if (EngineContext::Input()->IsKeyDown(SDL_BUTTON_RIGHT)) 
+	if (EngineContext::Input()->IsKeyDown(SDL_BUTTON_RIGHT))
 	{
 		// 朝向
 		// Vec2 offset = -EngineContext::Input()->GetMouseDeltaPosition() * sensitivity;

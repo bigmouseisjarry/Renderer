@@ -8,16 +8,21 @@
 #include "../intersection.glsl"     // types.glsl的BoundingSphere/BoundingBox在此（L0伞序）
 #include "../types.glsl"
 #include "../pbs.glsl"              // GetSurfaceInfo虹彩烘焙依赖IridescenceFresnel（pbs纯数学无环；guard挡伞内重复包含）
-#if(ENABLE_RAY_TRACING != 0)
-#extension GL_EXT_ray_tracing : enable
-#extension GL_EXT_ray_query : enable
-layout(set = 1, binding = SET1_BINDING_TLAS) uniform accelerationStructureEXT TLAS;
-#endif
-layout(set = 1, binding = SET1_BINDING_OBJECT) readonly buffer objects {
+// TLAS声明移居ray_query.glsl(set=2 b108)——set1回归"帧初齐装/序无关"纯集
+//（恒BUILD TDR案审计结论：TLAS是set0/set1唯一帧内GPU生产者成员）
+layout(set = 1, binding = SET1_BINDING_PRIMITIVE_INSTANCES) readonly buffer primitive_instances {
 
-    Object slot[MAX_PER_FRAME_OBJECT_SIZE];
+    PrimitiveInstanceRow instances[MAX_PER_FRAME_PRIMITIVE_INSTANCE_SIZE];   // B账本（slot名+Instance字段名沿用=slot读者零改；12-09 A/B双层刀）
 
-} OBJECTS;
+} PRIMITIVE_INSTANCES;
+
+// A账本独立块（★拆分刀12-12：单页ObjectStorePage→双缓冲——A/B容量与生命周期解耦+runtime化前置；
+// member名components沿用=读者一处token改：PRIMITIVES.primitives→PRIMITIVES.primitives）
+layout(set = 1, binding = SET1_BINDING_PRIMITIVES) readonly buffer primitives {
+
+    PrimitiveRow primitives[MAX_PRIMITIVE_SIZE];   // A账本（组件公摊+区间地址票）
+
+} PRIMITIVES;
 
 layout(set = 1, binding = SET1_BINDING_MATERIAL) readonly buffer materials { 
 
@@ -32,32 +37,21 @@ layout(set = 1, binding = SET1_BINDING_LIGHT) buffer lights {
 
 } LIGHTS;
 
-layout(set = 1, binding = SET1_BINDING_DDGI_SETTING) buffer volume_light_settings {
+// MESH_CARDS已随SC退役
+// 12-05清尾刀退役：DDGI_SETTING(25)/MESH_CLUSTER(6)/MESH_CLUSTER_GROUP(7)三块
+// （volume light线/页化账本，零读者；槽号留空不复用）
 
-    uint volumeLightCnt;
-    uint _padding0[3];
-    uint volumeLightIDs[MAX_VOLUME_LIGHT_COUNT];
-    VolumeLight volumeLights[MAX_VOLUME_LIGHT_COUNT];
+// v2RT记录表（query形态读源）——与SBT record payload同源同内容，
+// 由RenderRayTraceManager收集后每帧CPU写入（帧初齐装，与B账本同模式=序无关纯集成员）。
+// runtime-sized数组：容量归manager变量管（C++侧截断保证行号界内），shader侧不写死
+layout(set = 1, binding = SET1_BINDING_RT_RECORD) readonly buffer rt_records {
 
-} VOLUME_LIGHT_SETTINGS;
+    RTRecord slot[];
 
-layout(set = 1, binding = SET1_BINDING_MESH_CARD) readonly buffer mesh_cards {
+} RT_RECORDS;
 
-    MeshCardInfo slot[MAX_PER_FRAME_OBJECT_SIZE * 6];
-
-} MESH_CARDS;
-
-layout(set = 1, binding = SET1_BINDING_MESH_CLUSTER) readonly buffer mesh_clusters {
-
-    MeshCluster slot[MAX_PER_FRAME_CLUSTER_SIZE];
-
-} MESH_CLUSTERS;
-
-layout(set = 1, binding = SET1_BINDING_MESH_CLUSTER_GROUP) readonly buffer mesh_cluster_groups {
-
-    MeshClusterGroup slot[MAX_PER_FRAME_CLUSTER_SIZE];
-
-} MESH_CLUSTER_GROUPS;
+// NANITE_OVERRIDES（set1 b30覆盖域平铺表）已随刀5退役——材质解析改道表1/表2两本账
+// （槽号+RS条目留：池爆前科不删）
 
 layout(set = 1, binding = SET1_BINDING_VERTEX) readonly buffer vertices {
 
@@ -128,27 +122,22 @@ layout(set = 1, binding = SET1_BINDING_BINDLESS_TEXTURE_2D) uniform texture2D TE
 layout(set = 1, binding = SET1_BINDING_BINDLESS_TEXTURE_2D_ARRAY) uniform texture2DArray TEXTURES_2D_ARRAY[];
 layout(set = 1, binding = SET1_BINDING_BINDLESS_TEXTURE_CUBE) uniform textureCube TEXTURES_CUBE[];
 layout(set = 1, binding = SET1_BINDING_BINDLESS_TEXTURE_3D) uniform texture3D TEXTURES_3D[];
-mat4 FetchModel(in uint objectID)
+mat4 FetchModel(in uint primitiveInstanceID)
 {
-    return OBJECTS.slot[objectID].model;
+    return PRIMITIVE_INSTANCES.instances[primitiveInstanceID].model;
 }
 
-mat4 FetchPrevModel(in uint objectID)
+mat4 FetchPrevModel(in uint primitiveInstanceID)
 {
-    return OBJECTS.slot[objectID].prevModel;
+    // 刀1：B行prevModel退役——prevWorld=A行.prevBaseTransform×model（静态摆放下正确；动态局部变换=v2 payload流）
+    uint comp = PRIMITIVE_INSTANCES.instances[primitiveInstanceID].primitiveIndex;
+    return PRIMITIVES.primitives[comp].prevBaseTransform * PRIMITIVE_INSTANCES.instances[primitiveInstanceID].model;
 }
 
-uint FetchIndex(in uint objectID, in uint offset)
+// v2索引化间接绘制的IA已交付顶点号，索引流直读按indexID钥匙（cluster路径沿用objectID版）
+uint FetchIndexById(in uint indexID, in uint offset)
 {
-    uint indexID = OBJECTS.slot[objectID].indexID;
-    uint index = INDICES[indexID].index[offset];
-
-    return index;
-}
-
-uint FetchVertex(in uint objectID)
-{
-    return OBJECTS.slot[objectID].vertexID;
+    return INDICES[indexID].index[offset];
 }
 
 vec4 FetchVertexPos(in uint vertexID, in uint index)
@@ -251,15 +240,8 @@ vec4 FetchWorldTangent(in vec4 tangent, in mat4 model)
 }
 
 //光追顶点数据////////////////////////////////////////////////////////////////////////////
-
-uvec3 FetchTriangleIndex(in uint objectID, in uint triangleID, in vec3 barycentrics)
-{
-	uint indexID = OBJECTS.slot[objectID].indexID;
-
-	return uvec3(	INDICES[indexID].index[triangleID * 3],
-					INDICES[indexID].index[triangleID * 3 + 1],
-					INDICES[indexID].index[triangleID * 3 + 2]);
-}
+// FetchTriangleIndex/FetchVertex/FetchIndex(objectID版)已退役
+//   indexID终删，读者=RT哨兵分支已同步退役；FetchMaterialID保留=nanite票据解析活读者）
 
 vec4 FetchTrianglePos(in uint vertexID, in uvec3 triangleIndex, in vec3 barycentrics)
 {
@@ -308,20 +290,33 @@ vec3 FetchTriangleColor(in uint vertexID, in uvec3 triangleIndex, in vec3 baryce
 
 //texture////////////////////////////////////////////////////////////////////////////
 
+// 显式梯度采样（UE Nanite resolve同款）：vis-buffer材质pass的UV是逐像素手工重建的，没有硬件varying导数，
+// 2×2 quad跨界（三角/section边界）时隐式导数爆炸→mip跳变→取到深层平均色=接缝明暗虚线。
+// 只有define了NANITE_RESOLVE_EXPLICIT_GRADIENTS的shader（resolve.frag）走此路径：g_TexGrad*由调用侧
+// 在采样前赋值（重心常数梯度，逐三角解析；×scale=纹理uv变换的线性梯度传递）；其余shader不定义宏，
+// 预处理输出与旧版逐字节一致。
+#ifdef NANITE_RESOLVE_EXPLICIT_GRADIENTS
+vec2 g_TexGradX;
+vec2 g_TexGradY;
 vec4 FetchTex2D(in uint slot, in vec2 coord, in vec2 offset, in vec2 scale) {
-	return texture(sampler2D(TEXTURES_2D[slot], SAMPLER[1]), offset + coord * scale);   
+	return textureGrad(sampler2D(TEXTURES_2D[slot], SAMPLER[1]), offset + coord * scale, g_TexGradX * scale, g_TexGradY * scale);
 }
-
-vec4 FetchTex2D(in uint slot, in vec2 coord, in vec2 offset, in vec2 scale, in float lod) {
-	return textureLod(sampler2D(TEXTURES_2D[slot], SAMPLER[1]), offset + coord * scale, lod);   
-}
-
 vec4 FetchTex2D(in uint slot, in vec2 coord) {
-	return texture(sampler2D(TEXTURES_2D[slot], SAMPLER[1]), coord);   
+	return textureGrad(sampler2D(TEXTURES_2D[slot], SAMPLER[1]), coord, g_TexGradX, g_TexGradY);
 }
-
+#else
+vec4 FetchTex2D(in uint slot, in vec2 coord, in vec2 offset, in vec2 scale) {
+	return texture(sampler2D(TEXTURES_2D[slot], SAMPLER[1]), offset + coord * scale);
+}
+vec4 FetchTex2D(in uint slot, in vec2 coord) {
+	return texture(sampler2D(TEXTURES_2D[slot], SAMPLER[1]), coord);
+}
+#endif
+vec4 FetchTex2D(in uint slot, in vec2 coord, in vec2 offset, in vec2 scale, in float lod) {
+	return textureLod(sampler2D(TEXTURES_2D[slot], SAMPLER[1]), offset + coord * scale, lod);
+}
 vec4 FetchTex2D(in uint slot, in vec2 coord, in float lod) {
-	return textureLod(sampler2D(TEXTURES_2D[slot], SAMPLER[1]), coord, lod);   
+	return textureLod(sampler2D(TEXTURES_2D[slot], SAMPLER[1]), coord, lod);
 }
 
 vec4 FetchTexCube(in uint slot, in vec3 vector) {
@@ -342,9 +337,7 @@ vec4 FetchTex3D(in uint slot, in vec3 vector, in float lod) {
 
 //material////////////////////////////////////////////////////////////////////////////
 
-Material FetchMaterial(in uint objectID) {
-	return MATERIALS.slot[OBJECTS.slot[objectID].materialID]; 
-}
+// FetchMaterial已随刀5退役（覆盖域平铺表死亡；调用者=legacy rchit三兄弟+SC rasterize本就全休眠）
 
 int FetchMaterialInt(in Material material, in int index) {
 	return material.ints[index]; 
@@ -471,7 +464,7 @@ vec4 FetchSpecular(in Material material, in vec2 coord) {
     else return vec4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-// ———— GetSurfaceInfo（B真值源=材质域族长；2026-11-06自gbuffer.glsl迁入，Fetch*家族之冠）————
+// ———— GetSurfaceInfo（B真值源=材质域族长；20————
 // 三源教义：A屏源=gbuffer.glsl DecodeGBuffer（B的屏幕有损投影）；B真值=此处（顶点/命中处直构，唯一真值，
 // 顾客=光栅三写opaque/thin/forward+query命中RayQueryHitSurface+PT rchit命中）；C载荷源=trace侧payload
 // 字段直读（未来PT薄壳刀，扁平载全量SurfaceInfo）。
@@ -489,9 +482,20 @@ vec4 FetchSpecular(in Material material, in vec2 coord) {
 //     求值（pbs.glsl的S.iridescence>0.5分支）等RT镜面刀启用，烘焙轨届时退役。
 //   textureSpecular槽+FetchSpecular+FetchArm：全库零调用者（在册；specular贴图→F0接线是未来启用者）。
 //   emission强度除法历史悬案：TODO随迁（见下方FetchEmission调用处）。
-SurfaceInfo GetSurfaceInfo(uint objectID, vec2 texCoord, vec3 worldPos, vec3 normal, vec4 tangent, vec3 vColor, bool bakeIridescence, vec3 viewDir)
+// v2钥匙从objectID改为materialID（材质下放draw级——光栅=firstInstance白嫖gl_InstanceIndex，
+// RT=OBJECTS.materialID（单元2改记录行+override）；FetchMaterialID为旧objectID两跳的桥）
+// 读者仅cluster vert三兄弟+RT哨兵分支——
+// 摊平光栅材质=命令firstInstance、摊平RT材质=记录行；字段终删时点=刀2/刀3
+// FetchMaterialID已随刀5退役（覆盖域平铺表死亡）——材质解析两本账新口径：
+//   光栅簇=旁表列2（traversal合成期表2配方烙定）；RT命中=ray_query.glsl A行表1票→col1 cell→配方
+Material FetchMaterialByID(in uint materialID)
 {
-    Material material = FetchMaterial(objectID);
+    return MATERIALS.slot[materialID];
+}
+
+SurfaceInfo GetSurfaceInfo(uint materialID, vec2 texCoord, vec3 worldPos, vec3 normal, vec4 tangent, vec3 vColor, bool bakeIridescence, vec3 viewDir)
+{
+    Material material = MATERIALS.slot[materialID];
     vec4 albedo = FetchAlbedo(material, texCoord);
 
     if(material.useVertexColor != 0)

@@ -8,6 +8,10 @@ uint FetchLightTileEntries(vec3 ndc, out uint lightCount, out uint binBit)
     vec2 screenPixPos   = FetchScreenPixPos(ndc.xy);
     uvec2 tileId        = uvec2(uint(screenPixPos.x / LIGHT_CLUSTER_GRID_SIZE),
                                 uint(screenPixPos.y / LIGHT_CLUSTER_GRID_SIZE));
+    // ：hit点投影落在屏幕边界时，(ndc*0.5+0.5)*W/H
+    // 经浮点舍入可恰为W/H本身（2048/1152），除以tile尺寸得tileId=32/18越出一格；SolveDirectLightingPBS的严格
+    // 离屏判定拦不住这类点（含略小于1.0的值）→在此钳位，所有按hit点投影取tile的调用者一并覆盖
+    tileId              = min(tileId, uvec2(uint(LIGHT_CLUSTER_WIDTH) - 1u, uint(LIGHT_CLUSTER_HEIGHT) - 1u));
 
     float linearDepth   = LinearEyeDepth(ndc.z, CAMERA.near, CAMERA.far);
     uint binIdx         = min(uint(ZBIN_BIN_COUNT * log(linearDepth / CAMERA.near) / log(CAMERA.far / CAMERA.near)),

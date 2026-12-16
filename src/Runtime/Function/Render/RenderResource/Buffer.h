@@ -6,9 +6,11 @@
 #include "Function/Render/RHI/RHIStructs.h"
 #include "RenderStructs.h"
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 RHIBackendRef GlobalRHIBackend();   // TODO 避免模板类的循环引用
@@ -221,3 +223,71 @@ private:
 };
 template<typename Type, size_t arraySize>
 using ArrayBufferRef = std::shared_ptr<ArrayBuffer<Type, arraySize>>;
+
+// 运行期尺寸、可增长、CPU映射的T数组——Buffer<T>（单元素固定体）与ArrayBuffer<T,N>（编译期容量
+// 槽位竞技场+IndexAlloctor）之外的第三类：容量=加载期决定，无槽位分配（记账/偏移归持有者，
+// 本类只管容量与内容保留——最小面，不加Append/count防两处记账打架）。
+// 类型/旗标/用法=构造期常量：Init定死首块，Reserve重建传参=现役buffer的GetInfo()改size
+//（权威单源全字段随行——sharingMode/concurrent族等不会漂；RDGPool以GetInfo()为键重建资源同款哲学）。
+// Reserve=工厂建新+Pow2圆整+保内容拷贝（既有下标全部保义）+旧引用归零——回收走RHIBackend::Tick
+// 的refcount 6帧宽限（6>FIF=2在飞窗口），零新增机制。
+template<typename Type>
+class DynamicBuffer
+{
+public:
+    DynamicBuffer() = default;      // null态起步（manager构造期RHI未必就绪）；真创建在持有者Init()
+
+    void Init(ResourceType type, uint64_t initialCount = 1,
+        uint32_t creationFlag = BUFFER_CREATION_PERSISTENT_MAP,
+        MemoryUsage usage = MEMORY_USAGE_CPU_TO_GPU)
+    {
+        buffer = GlobalRHIBackend()->CreateBuffer({
+            .size = initialCount * sizeof(Type),
+            .memoryUsage = usage,
+            .type = type,
+            .creationFlag = creationFlag});
+        capacity = initialCount;
+    }
+
+    // 元素粒度：count≤容量→no-op返回false；否则Pow2建新+memcpy旧容量+重施debug名，返回true=发生重建。
+    // 前置=已Init（buffer非null）。true时一次性锁存的下游（如set1 b30回注族）需re-回注；
+    // 逐帧重读getter的RDG contract自愈无需理会
+    bool Reserve(uint64_t count)
+    {
+        assert(buffer != nullptr && "DynamicBuffer::Reserve before Init——持有者Init期必须先建stub"
+                                  "（懒建族=原Grow函数null分支的领地，DynamicBuffer没有）");
+        if(count <= capacity) return false;
+
+        uint64_t newCapacity = capacity ? capacity : 1;
+        while(newCapacity < count) newCapacity *= 2;
+
+        RHIBufferInfo info = buffer->GetInfo();
+        info.size = newCapacity * sizeof(Type);
+        RHIBufferRef fresh = GlobalRHIBackend()->CreateBuffer(info);
+
+        memcpy(fresh->Map(), buffer->Map(), size_t(capacity * sizeof(Type)));
+
+        buffer = fresh;     // 旧引用归零→RHIBackend::Tick按6帧宽限回收
+        capacity = newCapacity;
+
+        if(!debugName.empty()) buffer->SetDebugName(debugName);
+        return true;
+    }
+
+    Type* Data()                        { return (Type*)buffer->Map(); }
+    void SetData(const Type* data, uint64_t count, uint64_t index = 0)
+                                        { memcpy(Data() + index, data, size_t(count * sizeof(Type))); }
+    RHIBufferRef GetBuffer() const      { return buffer; }
+    uint64_t Capacity() const           { return capacity; }
+    bool Valid() const                  { return buffer != nullptr; }
+    void SetDebugName(const std::string& name)
+    {
+        debugName = name;
+        if(buffer) buffer->SetDebugName(name);
+    }
+
+private:
+    RHIBufferRef buffer;
+    uint64_t capacity = 0;
+    std::string debugName;
+};

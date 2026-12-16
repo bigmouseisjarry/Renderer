@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Component.h"
-#include "Core/Serialize/Serializable.h"
 
 #include <cstdint>
 #include <functional>
@@ -24,11 +23,4 @@ public:
 
 private:
     ScriptFunction onUpdate;
-
-private:
-    BeginSerailize()
-    SerailizeBaseClass(Component)
-    EndSerailize
-
-    EnableComponentEditourUI()
 };

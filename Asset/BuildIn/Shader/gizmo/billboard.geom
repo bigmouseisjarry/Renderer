@@ -44,8 +44,8 @@ void Emit(vec3 center, vec2 extent, uint textureID, vec4 color)
 
 void main()
 {
-	uint objectID = IN_ID[0];
-    GizmoBillboardInfo info           = GIZMO_DRAW_DATA.worldBillboards[objectID];
+	uint primitiveInstanceID = IN_ID[0];
+    GizmoBillboardInfo info           = GIZMO_DRAW_DATA.worldBillboards[primitiveInstanceID];
 
     Emit(info.center, info.extent, info.textureID, info.color);
 }

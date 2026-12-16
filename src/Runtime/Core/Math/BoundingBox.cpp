@@ -18,8 +18,8 @@ void AxisAlignedBox::Merge(const Vec3& newPoint)
 void AxisAlignedBox::Merge(const AxisAlignedBox& other)
 {
     minCorner = minCorner.cwiseMin(other.minCorner);
-    maxCorner = maxCorner.cwiseMin(other.maxCorner);
-
+    maxCorner = maxCorner.cwiseMax(other.maxCorner);     // 原cwiseMin=盒越并越小，
+                                                          // 唯一调用者Mesh::Merge受害（mesh ctor链aabb.max被钳到首顶点）
     center = 0.5f * (minCorner + maxCorner);
     halfExtent = center - minCorner;
 }

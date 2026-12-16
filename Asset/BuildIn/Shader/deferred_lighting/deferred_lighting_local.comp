@@ -20,9 +20,9 @@ void main()
     ivec2 pixel     = ivec2(gl_GlobalInvocationID.xy);
     vec2 uv         = ScreenPixToUV(pixel);
 
-    if(FetchDepth(uv) == 1.0f)  // 天空早退
+    if(FetchDepth(uv) > 0.99999f)  // 天空：emission直通（12-08三桶化skybox归GBuffer；阈值化=skybox插值舍入ε使==1.0f失效）
     {
-        imageStore(FINAL_COLOR, pixel, vec4(0.0f));
+        imageStore(FINAL_COLOR, pixel, vec4(DecodeEmissionRGBM(texelFetch(G_BUFFER_EMISSION, pixel, 0)), 1.0f));
         return;
     }
 
@@ -30,8 +30,7 @@ void main()
                                          texelFetch(G_BUFFER_NORMAL_SPECF, pixel, 0),
                                          texelFetch(G_BUFFER_EMISSION, pixel, 0),
                                          texelFetch(G_BUFFER_GEOMETRIC_NORMAL_AO, pixel, 0),
-                                         texelFetch(G_BUFFER_SPECULAR_F0_ROUGHNESS, pixel, 0),
-                                         texelFetch(G_BUFFER_IOR, pixel, 0).r);
+                                         texelFetch(G_BUFFER_SPECULAR_F0_ROUGHNESS, pixel, 0));
 
     vec4 worldPos   = DepthToWorld(uv);
     vec3 V          = normalize((CAMERA.pos - worldPos).xyz);

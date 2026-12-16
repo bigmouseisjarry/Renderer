@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <queue>
 #include <stack>
 #include <string>
@@ -52,9 +53,11 @@ public:
     const std::vector<std::shared_ptr<TimeScope>>& GetScopes();
     const TimePoint& GetBeginTime() { return begin; };
     const TimePoint& GetEndTime() { return end; };
-    inline uint32_t Size() const { return scopes.size(); }
+    inline uint32_t Size() const { std::lock_guard<std::mutex> lock(mutex); return scopes.size(); }
 
 private:
+    mutable std::mutex mutex;   // UAF刀(12-07)：worker(Push/Pop)与主线程帧尾(Clear)并发互斥
+
     std::vector<std::shared_ptr<TimeScope>> scopes;
     std::stack<std::shared_ptr<TimeScope>> runningScopes;
     uint32_t depth = 0;

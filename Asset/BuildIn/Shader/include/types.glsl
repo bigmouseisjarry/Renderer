@@ -39,26 +39,82 @@ struct GlobalIconInfo           //图标的bindless索引
 
 };
 
-struct Object 
+// v2RT记录行=SBT record的payload体（与C++ RTRecordRow逐字段对齐，std430 stride 16B）。
+// 行0=哨兵（全0xFFFFFFFF，cluster过渡态legacy分流）；query命中行号=rayQueryGetIntersection...
+// ShaderBindingTableRecordOffsetEXT（白嫖基行）+GeometryIndexEXT
+struct RTRecord
 {
-    mat4 model;
-    mat4 prevModel;
-    mat4 invModel;
+    uint vertexID;              //模型级VB钥匙（VertexStream表下标）
+    uint indexID;               //模型级IB钥匙（bindless INDICES下标）
+    uint firstIndex;            //Section在模型合并IB内的起始索引；全局三角=firstIndex+primitiveID*3
+    uint materialID;            //段材质（GPU材质池下标；收集时按组件材质解析）
+};
 
-    uint animationID;           //动画buffer索引
-    uint materialID;            //材质buffer索引
-    uint vertexID;
-    // 有些东西他不止一个
-    uint indexID;  
-    uint meshCardID;            //card索引起始值
-    uint _padding[3];           
+// ★A/B双层记账（12-09对齐UE GPUScene两级行）：PrimitiveInstanceRow=B行（objectID所指）
+//   PrimitiveRow=A行（组件公摊+实例区间地址票+钥匙/票枢纽）；帧首剔除链刀1：B行瘦身（见CPU侧RenderStructs.h同注）
+struct PrimitiveInstanceRow
+{
+    mat4 model;                 // 世界变换（=local×A.baseTransform）——唯一逐实例数据
+    uint primitiveIndex;        // ★反查A行钥匙（票据携带A行号前的寻址枢纽）
+    uint _padding[3];           // 凑齐16B（mat4 64B+uint4=68→stride 80）
+};
 
-    BoundingSphere sphere;  
-    BoundingBox box;
-    vec4 localScale;            //缩放值，物体可能带有从局部坐标到local的变换
-    vec4 modelScale;
+struct PrimitiveRow
+{
+    mat4 baseTransform;         // 组件基准变换（实例world=local×此基准）
+    mat4 prevBaseTransform;     // ★上帧基变换：prevWorld=此×B行model（替代B行prevModel）
+                                // （overrideBase已随刀5退役：材质解析改道表1/表2两本账）
+    uint animationID;           // 保留位（当前恒0零读者；动画回归时落A）
+    uint instanceOffset;        // ★地址票：本组件B行区间基址
+    uint numInstances;          // ★地址票：区间长度（ISM=N，普通组件=1）
 
+    BoundingSphere sphere;      // 资产局部包围球（刀1语义改：逐实例球由C推导=此×world）
+    BoundingBox box;            // 资产局部包围盒（同上语义；GPU读者已删）
     vec4 debugData;
+    uint naniteResourceEntry;   // ★钥匙1：nanite资源入口（0xFFFFFFFF=传统组件=路由位）
+    uint binTableOffset;        // ★表1票：判决块在RRM缓冲起点（刀2启用）
+    uint meshPassMask;          // ★表1票：有效pass栏位掩码（快筛用）
+    uint sectionCount;          // ★表1票：段数（传统遍历边界/nanite段根循环边界）
+    uint rtCard;                // ★RT票据化刀：RT卡映射（0xFFFFFFFF=无RT表示=C层bit1过滤；NSDMI默认C++侧=INVALID）
+};
+
+// ===== 帧首剔除链刀3：C层票据三件（C++侧RenderStructs.h同构，sizeof静态断言对账）=====
+struct PrimitiveCullEntry
+{
+    uint primitiveID;           // A行号（C读A行实例区间+资产局部球）
+    uint flags;                 // bit0=forceVisible（sky域恒可见绕测）
+};
+
+struct PrimitiveCullMeta
+{
+    uint primitiveCount;        // 本帧活组件数（=派发工作组数；视图不变）
+    uint primitiveInstanceCount;        // ΣnumInstances（CPU侧对账基线；视图不变）
+    uint ticketCount[MAX_VIEWS_PER_FRAME];           // ★期2 per-view：GPU原子可见票据数（CPU帧首清零）
+    uint frustumFail[MAX_VIEWS_PER_FRAME];           // ★期2 per-view：视锥拒绝数（forceVisible不计）
+    uint occlusionFail[MAX_VIEWS_PER_FRAME];         // ★期2 per-view：遮挡拒绝数（forceVisible不计）
+};
+
+struct CullTicket
+{
+    uint primitiveInstanceID;            // B行号
+    uint primitiveID;           // A行号
+};
+
+// ===== 帧首剔除链刀2：表2配方（C++侧BinRecipe 48B同构，static_assert对账）=====
+struct BinRecipe
+{
+    uint execSet;               // 传统行执行集下标（刀4：循环2按列经处理器注册管线烙定）
+    uint materialID;            // 材质池下标（两侧共用→firstInstance载荷/旁表）
+    uint vertexID;              // push钥匙：VERTICES槽（bindless顶点取数）
+    uint indexID;               // push钥匙：INDICES槽
+    uvec2 ibAddr;               // 传统配方（资产IB设备地址u64=2×u32小端——uint64_t不进共享struct惯例，
+                                //   RT_CUT/THIN_CAP同款；offset16天然8对齐=字节布局与C++ uint64_t一致）
+    uint ibSize;                // 绑定范围字节（整IB）
+    uint indexType;             // 1=VK_INDEX_TYPE_UINT32
+    uint indexCount;            // 段三角形数×3
+    uint firstIndex;            // 段在合并IB内的窗口
+    uint vertexOffset;          // 恒0（现行口径）
+    uint _padding;              // 44+4=48B
 };
 
 struct VertexStream
@@ -202,36 +258,9 @@ struct GizmoBillboardInfo
     vec4 color;
 };
 
-struct MeshCardInfo     // 单个Card的全部信息
-{
-	vec3 viewPosition;
-    float _padding0;
-	vec3 viewExtent;
-	float _padding1;
-    vec3 scale;
-    float _padding2;
+// MeshCardInfo已随Surface Cache整体退役
 
-	mat4 view;
-    mat4 proj;
-    mat4 viewProj;
-    mat4 invView;
-    mat4 invProj;
-
-	uvec2 atlasOffset;
-	uvec2 atlasExtent;
-
-    uvec2 sampleAtlasOffset;
-    uvec2 sampleAtlasExtent;
-};
-
-struct SurfaceCacheData     // SC fetch的数据载荷（FetchSurfaceCacheData出参，不进任何block）
-{
-    vec3 albedo;      // 原始反照率（cache存raw，未预乘metallic）
-    vec3 normal;
-    vec4 emission;
-    float roughness;
-    float metallic;
-};
+// SurfaceCacheData已随SC退役
 
 struct MeshCluster
 {
@@ -255,44 +284,43 @@ struct MeshClusterGroup
     BoundingSphere sphere;
 };
 
-struct MeshClusterDrawInfo
+// MeshClusterDrawInfo侧表退役（12-13侧表退役刀：三钥匙搬进簇行32B自由格——
+// @4=materialID/@24=primitiveInstanceID/@28=clusterID packed；vert经b13只读视图自索引行格）
+
+struct MeshDgcMeta        // ★12-15词表刀：旧IndirectMeshMeta退役（Indirect根迁Dgc；12-13类型名统一刀：更旧IndirectSetting退役）
 {
-    uint objectID;      // 每个cluster对应的物体的实例索引
-    uint clusterID;     // 对cluster的索引
+    uint _reserved[7];  // ★12-14扩充池：原processSize/drawSize/frustumCull/occlusionCull刀4遗物收编（GPU零写者）——与CPU侧同构
+    uint execCount;     // GPU原子可见行数（emit_draw.comp逐Section累加；Execute的sequenceCount源；CPU commit期清零；offset 28冻结约定）
 };
 
-struct IndirectSetting
-{
-    uint processSize;
-    uint pipelineStateSize;
-    uint _padding0[2];
+// IndirectMeshDrawInfo/IndirectClusterDrawInfo/IndirectClusterGroupDrawInfo退役
+// （旧剔除输入台GLSL镜像，零读者；12-13清尸刀收编DrawInfo——展开链死，材质id由配方烙行）
 
-    uint drawSize;
-    uint frustumCull;
-    uint occlusionCull;
-    uint _padding1;
+// ===== 2d树遍历域：Nanite GPU结构（与C++ POD逐字段对齐；页=raw字节自描述，仅地址行偏移常量伴行） =====
+#define NANITE_HIERARCHY_FANOUT 4
+#define NANITE_HIERARCHY_SLOT_DISABLED 0u
+#define NANITE_HIERARCHY_SLOT_LEAF 1u
+#define NANITE_HIERARCHY_SLOT_INTERNAL 2u
+
+// 树节点（144B=4槽；lodBounds/误差两档/childRef/numChildren/slotType——槽位语义见NaniteHierarchy.h）
+struct NaniteHierarchyNode
+{
+    vec4 lodBounds[4];              // 槽位子树LODBounds并集球（xyz+radius，模型空间）
+    float minLODError[4];           // 槽位子树最小簇lodError
+    float maxParentLODError[4];     // 槽位子树最大parentLodError（停在此槽接受的误差上界）
+    uint childRef[4];               // internal=全局节点下标 leaf=attached数组全局偏移（上传期已重定基）
+    uint numChildren[4];            // leaf=组children簇数 internal=0
+    uint slotType[4];               // 0=禁用 1=leaf 2=internal
 };
 
-struct IndirectMeshDrawInfo
-{
-    uint objectID;
-    uint commandID;
-};
+// NaniteInstance已随刀5退役（b109瞬态名单死亡：traversal改吃C层票据+资产表——
+// roots住NaniteAssetRow，材质走表2配方）
 
-struct IndirectClusterDrawInfo
+// ===== 帧首剔除链刀5：nanite资产表行（RNM上传期烙死恒定；行号=A行.naniteResourceEntry真值）=====
+struct NaniteAssetRow
 {
-    uint objectID;
-    uint clusterID;
-    uint commandID;
-    uint _padding;
-};
-
-struct IndirectClusterGroupDrawInfo
-{
-    uint objectID;
-    uint clusterGroupID;
-    uint commandID;
-    uint _padding;
+    uint rootCount;                                 // 段根数（每根=每段，无跨段run）
+    uint roots[MAX_SECTION_COUNT_PER_COMPONENT];    // 全局节点下标（走树种子；未用槽=0）
 };
 
 struct ClipmapLevel
@@ -415,15 +443,9 @@ struct RestirGISetting
     // 刀③退役：surfaceCacheFactor（cache查表路径）与hitShadingMode（A/B开关）——NEE为唯一形态
 };
 
-struct SurfaceCacheLightingDispatch
-{
-    uint meshCardID;
-    uint objectID;
-    uvec2 tileOffset;
-    uvec2 tileIndex;
-};
+// SurfaceCacheLightingDispatch已随SC退役
 
-// 表面着色参数全量结构体（对位HRP SurfaceInfo，2026-11-03 GBufferInfo升级并入）
+// 表面着色参数全量结构体（对位HRP SurfaceInfo，20
 // 一个结构体两级填充深度：光栅/deferred档由DecodeGBuffer(纹理)或GetSurfaceInfo(材质采集)填子集，
 // RT档将来由材质直构路径填全量。命名按我们既有词汇：HRP.specular→F0 / HRP.smoothness→roughness反向 / HRP.index→ior。
 struct SurfaceInfo

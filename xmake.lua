@@ -1,5 +1,7 @@
 add_rules("mode.debug", "mode.release")
-add_requires("vulkansdk", "libsdl3","imgui", "stb", "assimp", "cereal", "spdlog", "eventpp", "meshoptimizer", "metis", "mikktspace", "eigen", "stduuid")
+add_requires("vulkansdk", "libsdl3","imgui", "stb", "assimp", "spdlog", "eventpp", "meshoptimizer", "metis", "mikktspace", "eigen")
+add_requires("minizip v1.3.2", {configs = {cmake = false}})   -- assimp依赖链的minizip：cmake默认构建路径=ar解析挂死，
+                                                       -- 必须走xmake规则（cl直编）——永久保留，勿还原（f -c清配置后会重弹安装确认，答y）
 set_encodings("utf-8")
 
 target("renderer")
@@ -45,10 +47,11 @@ target("renderer")
                     "thirdparty/ShaderMake",
                     "thirdparty/lemon",
                     "thirdparty/MathLib")                
-    add_packages("vulkansdk", "libsdl3","imgui", "stb", "assimp", "cereal", "spdlog", "eventpp", "meshoptimizer", "metis", "mikktspace", "eigen", "stduuid")
+    add_packages("vulkansdk", "libsdl3","imgui", "stb", "assimp", "spdlog", "eventpp", "meshoptimizer", "metis", "mikktspace", "eigen")
     if is_plat("windows") then
         add_defines("WIN32")
         add_syslinks("ole32")
+        add_ldflags("/MANIFEST:EMBED", "/MANIFESTINPUT:renderer.manifest", {force = true})   -- DPI感知声明（12-07字体尺寸案）
     else
         add_syslinks("pthread")
     end

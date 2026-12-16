@@ -10,7 +10,6 @@
 #include "../../include/light.glsl"
 #include "../../include/reprojection.glsl"
 #include "../../include/gizmo.glsl"
-#include "../../include/surface_cache.glsl"
 
 #ifndef SVGF_COMMON_GLSL
 #define SVGF_COMMON_GLSL

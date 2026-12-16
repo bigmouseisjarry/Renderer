@@ -39,7 +39,7 @@ void main()
     imageStore(CURRENT_MOMENTS,    ivec2(pixel.xy), vec4(0.0));
 
 
-    uint objectID   = FetchObjectIDTex(pixel);
+    uint primitiveInstanceID   = FetchPrimitiveInstanceIDTex(pixel);
     vec2 velocity   = FetchVelocityTex(pixel);
     vec3 normal     = DecodeGBufferNormal(texelFetch(G_BUFFER_NORMAL_SPECF, pixel, 0).xyz);
 
@@ -58,9 +58,9 @@ void main()
     bool valid = Reproject(		// 此处用的是更精确的重投影，对重投影后的临近2x2像素检查有效性，并做双线性插值
         pixel, 					// 明显提升效果
         velocity,				// ReLAX还使用了bicubic的插值，暂时没做
-        objectID,
+        primitiveInstanceID,
         normal,
-        OBJECT_ID[1],
+        PRIMITIVE_INSTANCE_ID[1],
         HISTORY_G_BUFFER_NORMAL_ROUGHNESS,
 		HISTORY_COLOR_VARIANCE,
 		HISTORY_MOMENTS,
@@ -96,7 +96,7 @@ void main()
 
 	float blend = SETTING.alpha;
 	if (any(isnan(prevColor)) || 
-		FetchDepthTex(pixel) == 1.0f || 
+		FetchDepthTex(pixel) > 0.99999f ||
 		!valid) 
 	{
 		historyLength = 0.0f;

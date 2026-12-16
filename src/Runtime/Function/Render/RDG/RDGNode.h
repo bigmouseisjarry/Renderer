@@ -144,11 +144,15 @@ public:
     uint64_t get_size() const { return info.size; }
     const RHIBufferInfo& GetInfo() { return info; }
 
-private:  
+private:
     RHIBufferInfo info;
     RHIResourceState initState; // 从池中/外部引用时的最初状态
 
     RHIBufferRef buffer;        // 执行时分配和绑定，会动态更新，在最后一个依赖pass完成后返回资源池
+
+    // 代理节点携带的TLAS句柄——buffer本尊只是依赖追踪的锚，
+    // set2的AS描述符写此句柄（pass_binding_phase按edge->type==RAY_TRACING分流）
+    RHITopLevelAccelerationStructureRef accelerationStructure;
 
     friend class RDGBufferBuilder;
     friend class RDGBuilder;

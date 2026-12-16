@@ -20,14 +20,13 @@ void main()
     ivec2 pixel     = ivec2(gl_GlobalInvocationID.xy);
     vec2 uv         = ScreenPixToUV(pixel);
 
-    if(FetchDepth(uv) == 1.0f) return;    // 天空早退不store（①已写黑）
+    if(FetchDepth(uv) > 0.99999f) return;    // 天空早退不store（①已写emission直通；阈值化同gi_merge）
 
     SurfaceInfo S  = DecodeGBuffer(texelFetch(G_BUFFER_DIFFUSE_TRANSPARENT, pixel, 0),
                                          texelFetch(G_BUFFER_NORMAL_SPECF, pixel, 0),
                                          texelFetch(G_BUFFER_EMISSION, pixel, 0),
                                          texelFetch(G_BUFFER_GEOMETRIC_NORMAL_AO, pixel, 0),
-                                         texelFetch(G_BUFFER_SPECULAR_F0_ROUGHNESS, pixel, 0),
-                                         texelFetch(G_BUFFER_IOR, pixel, 0).r);
+                                         texelFetch(G_BUFFER_SPECULAR_F0_ROUGHNESS, pixel, 0));
 
     vec4 worldPos   = DepthToWorld(uv);
     vec3 V          = normalize((CAMERA.pos - worldPos).xyz);

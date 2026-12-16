@@ -1,6 +1,5 @@
 #pragma once
 
-#include "Core/Serialize/Serializable.h"
 #include "Function/Render/RenderResource/RenderStructs.h"
 
 #include <memory>
@@ -18,6 +17,7 @@ enum ComponentType
 	DIRECTIONAL_LIGHT_COMPONENT,
 	VOLUME_LIGHT_COMPONENT,
 	MESH_RENDERER_COMPONENT,
+	INSTANCED_MESH_COMPONENT,
 	SKYBOX_COMPONENT,
 	SCRIPT_COMPONENT,
 
@@ -30,8 +30,6 @@ public:
 	Component() = default;
 	virtual ~Component() {};
 
-	virtual void OnLoad() {};						// 文件操作接口，负责序列化时加载和存储
-	virtual void OnSave() {};
 	virtual void OnInit() { init = true; }			// 初始化接口
 	virtual void OnUpdate(float deltaTime) = 0;		// 循环接口，执行功能逻辑
 
@@ -49,17 +47,13 @@ public:
 
 private:
 	bool init = false;
-	
-	std::weak_ptr<Entity> entity;	 
-	friend class Entity;
 
-private:
-    BeginSerailize()
-    EndSerailize
+	std::weak_ptr<Entity> entity;
+	friend class Entity;
 };
 
-#define EnableComponentEditourUI() \
-friend class ComponentWidget;
+// 12-08旧UI退役：ComponentWidget随widget清理删除——宏体清空（调用点零改动保留空占位）
+#define EnableComponentEditourUI()
 
 #define InitComponentIfNeed() \
 if (!Inited()) OnInit();

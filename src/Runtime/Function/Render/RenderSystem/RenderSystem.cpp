@@ -3,45 +3,45 @@
 #include "Function/Global/EngineContext.h"
 #include "Function/Global/EngineThreadPool.h"
 #include "Function/Render/RDG/RDGBuilder.h"
-#include "Function/Render/RenderPass/GPUCullingPass.h"
-#include "Function/Render/RenderPass/ClusterLightingPass.h"
+#include "Function/Render/RenderPass/Geometry/EmitDrawPass.h"
+#include "Function/Render/RenderPass/Lighting/ClusterLightingPass.h"
 #include "Function/Render/RenderPass/IBLPass.h"
-#include "Function/Render/RenderPass/DepthPass.h"
-#include "Function/Render/RenderPass/DepthPyramidPass.h"
+#include "Function/Render/RenderPass/Raster/DepthPass.h"
 #include "Function/Render/RenderPass/ClipmapPass.h"
-#include "Function/Render/RenderPass/GBufferPass.h"
-#include "Function/Render/RenderPass/GBufferThinPass.h"
-#include "Function/Render/RenderPass/SurfaceCachePass.h"
-#include "Function/Render/RenderPass/ReprojectionPass.h"
-#include "Function/Render/RenderPass/DeferredLightingPass.h"
-#include "Function/Render/RenderPass/SSSRPass.h"
+#include "Function/Render/RenderPass/Raster/GBufferPass.h"
+#include "Function/Render/RenderPass/Raster/SkyPass.h"
+#include "Function/Render/RenderPass/Lighting/ReprojectionPass.h"
+#include "Function/Render/RenderPass/Lighting/DeferredLightingPass.h"
+#include "Function/Render/RenderPass/Lighting/SSSRPass.h"
 #include "Function/Render/RenderPass/VolumetricFogPass.h"
 #include "Function/Render/RenderPass/ReSTIRDIPass.h"
-#include "Function/Render/RenderPass/ReSTIRGIPass.h"
+#include "Function/Render/RenderPass/Lighting/ReSTIRGIPass.h"
 #include "Function/Render/RenderPass/SVGFPass.h"
-#include "Function/Render/RenderPass/NRDPass.h"
-#include "Function/Render/RenderPass/ForwardPass.h"
+#include "Function/Render/RenderPass/Lighting/NRDPass.h"
+#include "Function/Render/RenderPass/Post/ForwardPass.h"
 #include "Function/Render/RenderPass/ClipmapVisualizePass.h"
 #include "Function/Render/RenderPass/BloomPass.h"
-#include "Function/Render/RenderPass/FXAAPass.h"
-#include "Function/Render/RenderPass/TAAPass.h"
-#include "Function/Render/RenderPass/ExposurePass.h"
-#include "Function/Render/RenderPass/PostProcessingPass.h"
+#include "Function/Render/RenderPass/Post/FXAAPass.h"
+#include "Function/Render/RenderPass/Post/TAAPass.h"
+#include "Function/Render/RenderPass/Post/ExposurePass.h"
+#include "Function/Render/RenderPass/Post/PostProcessingPass.h"
 #include "Function/Render/RenderPass/RayTracingBasePass.h"
 #include "Function/Render/RenderPass/PathTracingPass.h"
-#include "Function/Render/RenderPass/GizmoPass.h"
-#include "Function/Render/RenderPass/EditorUIPass.h"
+#include "Function/Render/RenderPass/Post/GizmoPass.h"
+#include "Function/Render/RenderPass/Post/EditorUIPass.h"
 #include "Function/Render/RenderPass/TestTrianglePass.h"
-#include "Function/Render/RenderPass/TLASUpdatePass.h"
-#include "Function/Render/RenderPass/PresentPass.h"
+#include "Function/Render/RenderPass/Geometry/TLASUpdatePass.h"
+#include "Function/Render/RenderPass/Geometry/ClusterCullPass.h"
+#include "Function/Render/RenderPass/Geometry/PrimitiveCullPass.h"
+#include "Function/Render/RenderPass/Post/PresentPass.h"
 #include "Function/Render/RenderPass/RenderPass.h"
-#include "RenderSurfaceCacheManager.h"
 #include <memory>
 #include <set>
 
 void RenderSystem::InitSDL()
 {
     // TODO:后续加入SDL_INIT_AUDIO
+    // DPI感知经renderer.manifest声明（12-07：SDL3 3.4+已删WINDOWS_DPI系列hint=应用自理，走清单嵌入）
     SDL_Init(SDL_INIT_VIDEO);
     window = SDL_CreateWindow("Toy Renderer", WINDOW_EXTENT.width, WINDOW_EXTENT.height, SDL_WINDOW_VULKAN);
 }
@@ -58,10 +58,12 @@ void RenderSystem::Init()
 
     lightManager = std::make_shared<RenderLightManager>();
     meshManager = std::make_shared<RenderMeshManager>();
-    surfaceCacheManager = std::make_shared<RenderSurfaceCacheManager>();
+    naniteManager = std::make_shared<RenderNaniteManager>();
+    rayTraceManager = std::make_shared<RenderRayTraceManager>();
     lightManager->Init();
     meshManager->Init();
-    surfaceCacheManager->Init();
+    naniteManager->Init();
+    rayTraceManager->Init();
 
     InitBaseResource(); 
     InitPasses();  
@@ -75,9 +77,9 @@ void RenderSystem::InitBaseResource()
     swapchain     = backend->CreateSwapChain({ surface, queue, FRAMES_IN_FLIGHT, surface->GetExetent(), COLOR_FORMAT });
 
     // 队列调度配置：编译器与帧槽预建共用同一份（QueryConfiguredQueues按它枚举，保证slot下标与all_queues对齐）
-    QueueScheduleConfig queueCfg{}; 
+    QueueScheduleConfig queueCfg{};
     queueCfg.enable_graphic_queues = 1;
-    queueCfg.enable_async_compute_queues = 1;   
+    queueCfg.enable_async_compute_queues = 1;    // 轮8+——转正验收补多队列形态（FrameDump/syncval/GPU-AV）
     queueCfg.enable_copy_queues = 0;
     queueCfg.enable_debug_output = false;
 
@@ -108,15 +110,15 @@ void RenderSystem::InitBaseResource()
 
 
         PassBindingConfig passBindingConfig{};
-        passBindingConfig.enable_debug_output = false;      // 排查时与barrier输出一起开：可见每pass描述符写入时机
+        passBindingConfig.enable_debug_output = false;      // 排查时与barrier输出一起开：可见每pass描述符写入时机（12-07透光案排查毕已还原）
 
         BarrierGenerationConfig barrierGenerationConfig{};
-        barrierGenerationConfig.enable_debug_output = false;
+        barrierGenerationConfig.enable_debug_output = false;      // 诊断期曾开(日志税~2000行/帧)，还原
 
         CommandRecordingConfig commandRecordingConfig{};
         commandRecordingConfig.enable_debug_markers = true;
-        commandRecordingConfig.enable_debug_output = false;       
-        commandRecordingConfig.enable_gpu_timing = false;
+        commandRecordingConfig.enable_debug_output = false;        // 11-27 episode取证三轮毕——还原false
+        commandRecordingConfig.enable_gpu_timing = true;            // 刀3步2立方体实验测量
         commandRecordingConfig.chunk_count = 3;     // ANY池worker(2) + 主线程(1)——亦是每队列预建命令流数
         rdgCompilers[i] = std::make_shared<RDGCompiler>(crossFrameRegistry, renderQuery, queueCfg, reorderConfig, passBindingConfig, barrierGenerationConfig, commandRecordingConfig);
     }
@@ -141,19 +143,21 @@ void RenderSystem::InitPasses()
 {
     meshPasses[MESH_DEPTH_PASS]                 = std::make_shared<DepthPass>();
     meshPasses[MESH_G_BUFFER_PASS]              = std::make_shared<GBufferPass>();
-    meshPasses[MESH_G_BUFFER_THIN_PASS]         = std::make_shared<GBufferThinPass>();    
+    // MESH_G_BUFFER_THIN_PASS槽（12-08合并刀前置）：GBufferThinPass退役（二桶归GBuffer的新设计另做）——槽位nullptr，枚举保留
+    meshPasses[MESH_SKY_PASS]                   = std::make_shared<SkyPass>();                  // 12-09刀2：天空立户（紧跟GBuffer同附件域续画）
     meshPasses[MESH_FORWARD_PASS]               = std::make_shared<ForwardPass>();
 
+    passes[CLUSTER_CULL_PASS]               = std::make_shared<ClusterCullPass>();
     passes[TLAS_UPDATE_PASS]                    = std::make_shared<TLASUpdatePass>();
-    passes[GPU_CULLING_PASS]                    = std::make_shared<GPUCullingPass>();
+    passes[EMIT_DRAW_PASS]                    = std::make_shared<EmitDrawPass>();
     passes[CLUSTER_LIGHTING_PASS]               = std::make_shared<ClusterLightingPass>();
     passes[IBL_PASS]                            = std::make_shared<IBLPass>();
     passes[DEPTH_PASS]                          = meshPasses[MESH_DEPTH_PASS];
-    passes[DEPTH_PYRAMID_PASS]                  = std::make_shared<DepthPyramidPass>();         // 0.3
+    // DEPTH_PYRAMID_PASS槽（12-08合并刀）：金字塔并入DepthPass内部子pass——槽位nullptr，枚举保留
     passes[CLIPMAP_PASS]                        = nullptr;
     passes[G_BUFFER_PASS]                       = meshPasses[MESH_G_BUFFER_PASS];
-    passes[G_BUFFER_THIN_PASS]                  = meshPasses[MESH_G_BUFFER_THIN_PASS];
-    passes[SURFACE_CACHE_PASS]                  = nullptr;
+    // G_BUFFER_THIN_PASS槽同上退役（nullptr，枚举保留）
+    passes[SKY_PASS]                            = meshPasses[MESH_SKY_PASS];
     passes[REPROJECTION_PASS]                   = std::make_shared<ReprojectionPass>();
     passes[DEFERRED_LIGHTING_PASS]              = std::make_shared<DeferredLightingPass>();     // 0 ?
     passes[RESTIR_DI_PASS]                      = nullptr;
@@ -176,13 +180,16 @@ void RenderSystem::InitPasses()
     passes[TEST_TRIANGLE_PASS]                  = std::make_shared<TestTrianglePass>();
     passes[EDITOR_UI_PASS]                      = std::make_shared<EditorUIPass>();
     passes[PRESENT_PASS]                        = std::make_shared<PresentPass>();
+    passes[PRIMITIVE_CULL_PASS]                  = std::make_shared<PrimitiveCullPass>();     // 帧首剔除链刀3：C层（Present后追加=无消费者时序无关，刀4再议位次）
 
     passes[BLOOM_PASS]->SetEnable(false);       //TODO
     passes[VOLUMETIRC_FOG_PASS]->SetEnable(false);
 
+    // 置空方案作废（用户指出下游依赖会崩）——改占位TLAS方案（TLASUpdatePass单实例
+    //   占位，全部主路径trace打简单内容），三个trace pass恢复在场（trace占位TLAS无害）
+
 #if ENABLE_RAY_TRACING
     passes[CLIPMAP_PASS]                    = std::make_shared<ClipmapPass>();
-    passes[SURFACE_CACHE_PASS]              = std::make_shared<SurfaceCachePass>();         //
     passes[RESTIR_DI_PASS]                  = std::make_shared<ReSTIRDIPass>();
     passes[RESTIR_GI_PASS]                  = std::make_shared<ReSTIRGIPass>();             // 0.6
     passes[SVGF_PASS]                       = std::make_shared<SVGFPass>();
@@ -226,12 +233,16 @@ void RenderSystem::Tick()
 
         // 非常简单的并行
         EngineContext::ThreadPool()->AddQueuedWork([this]() {
-            // 更新surfaceCache
-            surfaceCacheManager->Tick();
-            });
-        EngineContext::ThreadPool()->AddQueuedWork([this]() {
             // 准备各个meshpass的绘制信息
             meshManager->Tick();
+            });
+        EngineContext::ThreadPool()->AddQueuedWork([this]() {
+            // Nanite域（2a骨架：registry无每帧工作；页/树喂数自2b/2c起）
+            naniteManager->Tick();
+            });
+        EngineContext::ThreadPool()->AddQueuedWork([this]() {
+            // 收集光追instance（TLAS构建在RDG的TLASUpdatePass）
+            rayTraceManager->Tick();
             });
         EngineContext::ThreadPool()->AddQueuedWork([this]() {
             // 准备光源信息

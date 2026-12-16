@@ -1,0 +1,62 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_samplerless_texture_functions : require   // set0→math链texelFetch（culling族同款）
+// ★RT切割误差CS（12-05刀b落；★12-16票据化刀：入口自RT_CUT_REG_RANGES注册流迁C层RT视图票据窗）：
+// UE CalculateReferenceErrorCS语义（NaniteRayTracing.usf:503-556）。
+//
+// 一线程一票据（cluster_cull消费同款派发；派发上界=C层primitiveInstanceCount CPU基线，
+// GPU真值守卫=CULL_META.meta.ticketCount[push.viewId]）。票据→A行（rtCard=卡映射，原注册表
+// range.card接替者）+B行（FetchModel+资产局部球）→整球×视锥分类+双投影+钳质量档→
+// atomicMin进卡误差行（同卡多票据跨线程atomicMin合并=UE InterlockedMin同款非负float位序技巧）。
+//
+// 语义：Error=允许误差预算（小=苛求=细）；走树门=cardError<maxParentLODError[s]；NaN全1=零下探。
+// 分类用球×视锥（UE=盒×视锥）——球保守超集=偏可见=偏细=安全方向。
+// ★屏外降细节与UE数值吻合：OffscreenMinCutError=4.0（NaniteRayTracing.cpp:70-81 cvar默认）。
+
+#include "../../include/set0/set0.glsl"        // CAMERA/intersection(FrustumIntersectSphere)/types（L0伞序先行）
+#include "../../include/set2/set2.glsl"        // set1链（OBJECTS/FetchModel）+set2块（票据窗/VIEW_REGISTRY/CUT_ERRORS）
+#include "../include/cut.glsl"      // 双投影数学（只读CAMERA——必须在其后）
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform RTCutErrorSetting {
+    uint viewId;               // ★期2消费端惯例：viewId从push给出（期3阴影视图注册后RT视图行号漂移=改C++一处零重编）
+    float maxPixelsPerEdge;    // 像素误差容忍旋钮（与traversal同源同值）
+    float screenHeight;
+} SETTING;
+
+void main()
+{
+    const uint t = gl_GlobalInvocationID.x;
+    if(t >= CULL_META.meta.ticketCount[SETTING.viewId]) return;    // GPU真值守卫（票据=RT视图产出）
+    const ViewDataRow view = VIEW_REGISTRY.rows[SETTING.viewId];   // 票据窗分址=行内烙定（单一事实源）
+    const CullTicket ticket = CULL_TICKETS.tickets[view.ticketBase + t];
+
+    const PrimitiveRow comp = PRIMITIVES.primitives[ticket.primitiveID];   // A行（rtCard+资产局部球）
+    const uint card = comp.rtCard;
+    if(card == 0xFFFFFFFFu) return;    // 双保险（C层bit1过滤后的不变量；防御撕裂窗口）
+
+    // 每票据一份：整mesh包围球×一次投影（UE CalculateReferenceErrorCS语义对齐）
+    mat4 model = FetchModel(ticket.primitiveInstanceID);
+    float uniformScale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));
+    if(uniformScale <= 0.0f) uniformScale = 1.0f;
+
+    // 刀1：B行sphere退役——资产局部球住A行，经componentIndex间接
+    BoundingSphere localSphere = PRIMITIVES.primitives[PRIMITIVE_INSTANCES.instances[ticket.primitiveInstanceID].primitiveIndex].sphere;
+    vec3 center = (model * vec4(localSphere.centerRadius.xyz, 1.0f)).xyz;
+    float radius = localSphere.centerRadius.w * uniformScale;
+
+    // 分类+投影（UE双分支直翻；伪投影偏置：OffscreenLODBias=1.0默认→MaxPixelsPerEdgeMultiplier加倍
+    // →LODScale减半→误差加倍）
+    float lodScale = 0.5f * abs(CAMERA.proj[1][1]) * SETTING.screenHeight / SETTING.maxPixelsPerEdge;
+    BoundingSphere ws;
+    ws.centerRadius = vec4(center, radius);
+
+    float err;
+    if(FrustumIntersectSphere(CAMERA.frustum, ws))
+        err = max(CutProjectedEdgeScaleMin(center, radius) / uniformScale / lodScale, 0.0f);
+    else
+        err = max(CutProjectedEdgeScaleMinOffscreen(center, radius) / uniformScale / (lodScale * 0.5f), 4.0f);
+
+    atomicMin(RT_CUT_ERRORS.errors[card], floatBitsToUint(err));   // 同卡多票据跨线程atomicMin合并
+}

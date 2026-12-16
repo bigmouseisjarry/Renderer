@@ -199,6 +199,16 @@ uint32_t Partitioner::Bisect(std::shared_ptr<MetisGraph> graphData, std::shared_
             1.0f - float(expNumParts >> 1) / expNumParts
         };
 
+        // bLoose宽松平衡（UE GraphPartitioner.cpp:162-165直翻，12-06单变量重测）：
+        // "高层放宽容差——接近分区尺寸前严格平衡不重要"（UE原注）。UFACTOR=METIS不平衡
+        // 容差（单位=千分之偏差预算，1=0.1%≈严格，200=20%≈宽松）；bLoose=分区数上量
+        // 或尺寸已参差时允许空间局部性压过尺寸均衡。12-02失败实验曾捆绑"就近取整"
+        // 改动=双变量污染（账本已记），本刀只动UFACTOR，TargetNumPartitions保持ceil。
+        idx_t options[METIS_NOPTIONS];
+        METIS_SetDefaultOptions(options);
+        bool bLoose = expNumParts >= 128 || maxPartSize / minPartSize > 1;
+        options[METIS_OPTION_UFACTOR] = bLoose ? 200 : 1;
+
         int res = METIS_PartGraphRecursive(
             &graphData->nvtxs,                 //待划分目标（顶点）数
             &nw,                                //
@@ -210,7 +220,7 @@ uint32_t Partitioner::Bisect(std::shared_ptr<MetisGraph> graphData, std::shared_
             &npart,                             //划分数目
             part_weight,                        //划分权重
             nullptr,
-            nullptr,                            //METIS选项
+            options,                            //METIS选项（原nullptr=默认严格平衡）
             &ncut,
             part.data()                         //划分结果，每个顶点的类别
         );

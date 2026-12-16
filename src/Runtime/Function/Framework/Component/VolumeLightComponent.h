@@ -3,7 +3,6 @@
 #include "Component.h"
 #include "Core/Math/BoundingBox.h"
 #include "Core/Math/Math.h"
-#include "Core/Serialize/Serializable.h"
 #include "Function/Global/Definations.h"
 #include "Function/Render/RenderResource/RenderResourceManager.h"
 #include "Function/Render/RenderResource/RenderStructs.h"
@@ -86,27 +85,5 @@ private:
 
     void UpdateTexture();
 
-private:
-    BeginSerailize()
-    SerailizeBaseClass(Component)
-    SerailizeEntry(enable)
-    SerailizeEntry(probeCounts)
-    SerailizeEntry(gridStep)
-    SerailizeEntry(raysPerProbe)
-    SerailizeEntry(normalBias)
-    SerailizeEntry(energyPreservation)
-    SerailizeEntry(depthSharpness)
-    SerailizeEntry(blendWeight)
-    SerailizeEntry(enable)
-    SerailizeEntry(visibilityTest)
-    SerailizeEntry(infiniteBounce)
-    SerailizeEntry(randomOrientation)
-    SerailizeEntry(visulaize)
-    SerailizeEntry(visulaizeMode)
-    SerailizeEntry(visulaizeProbeScale)
-    SerailizeEntry(updateFrequences)
-    EndSerailize
-
-    EnableComponentEditourUI()
     friend class RenderLightManager;
 };

@@ -14,7 +14,7 @@ layout(location = 0) rayPayloadInEXT Payload RAY_PAYLOAD;
 
 void main()
 {
-    RAY_PAYLOAD.objectID = 0;
+    RAY_PAYLOAD.primitiveInstanceID = 0;
     RAY_PAYLOAD.normal = vec3(0.0);
     RAY_PAYLOAD.albedo = vec4(0.0);
     RAY_PAYLOAD.worldPos = vec3(0.0);

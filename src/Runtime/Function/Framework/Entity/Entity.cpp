@@ -4,22 +4,6 @@
 
 #include <memory>
 
-void Entity::Load()
-{
-    for (auto& component : components)
-    {
-        component->OnLoad();
-    }
-}
-
-void Entity::Save()
-{
-    for (auto& component : components)
-    {
-        component->OnSave();
-    }
-}
-
 void Entity::Init()
 {
     for (auto& component : components)

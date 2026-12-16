@@ -1,7 +1,9 @@
 
 #include "Core/Math/Math.h"
 #include <crtdbg.h>
+#include "CrashHandler.h"
 #include "Function/Framework/Component/MeshRendererComponent.h"
+#include "Function/Framework/Component/InstancedMeshComponent.h"
 #include "Function/Framework/Component/PointLightComponent.h"
 #include "Function/Framework/Component/TransformComponent.h"
 #include "Function/Framework/Component/DirectionalLightComponent.h"
@@ -22,12 +24,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-void LoadScene()
-{
-    std::shared_ptr<Scene> scene = EngineContext::World()->LoadScene("Asset/BuildIn/Scene/default.asset");
-    EngineContext::World()->SetActiveScene(scene->GetName());
-}
 
 void InitCornellBoxScene()
 {
@@ -106,9 +102,8 @@ void InitCornellBoxScene()
             .loadMaterials = false,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = false,
-            //.generateVirtualMesh = true,
-            .cacheCluster = false
+            
+            //.generateNanite = true,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Basic/sphere_div.obj", processSetting);
 
@@ -144,9 +139,8 @@ void InitCornellBoxScene()
             .loadMaterials = false,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = false,
-            //.generateVirtualMesh = true,
-            .cacheCluster = false
+            
+            //.generateNanite = true,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/stanford/bunny.obj", processSetting);
 
@@ -176,9 +170,8 @@ void InitCornellBoxScene()
             .loadMaterials = false,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = false,
-            //.generateVirtualMesh = true,
-            .cacheCluster = false
+            
+            //.generateNanite = true,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/lion_head/lion_head.fbx", processSetting);
 
@@ -200,9 +193,7 @@ void InitCornellBoxScene()
             .loadMaterials = false,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = false,
-            .generateVirtualMesh = false,
-            .cacheCluster = false
+            .generateNanite = false,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Basic/cube.obj", processSetting);
 
@@ -252,9 +243,8 @@ void InitCornellBoxScene()
             .loadMaterials = false,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = false,
-            //.generateVirtualMesh = true,
-            .cacheCluster = false
+            
+            //.generateNanite = true,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Basic/cube.obj", processSetting);
 
@@ -348,8 +338,6 @@ void InitScene()
         skyboxPaths.push_back("Asset/BuildIn/Texture/skybox/Factory_Sunset_Sky_Dome_LDR/pz.png");
         skyboxPaths.push_back("Asset/BuildIn/Texture/skybox/Factory_Sunset_Sky_Dome_LDR/nz.png");
         TextureRef skyboxTexture = std::make_shared<Texture>(skyboxPaths, TEXTURE_TYPE_CUBE);
-        //EngineContext::Asset()->SaveAsset(skyboxTexture, "Asset/BuildIn/Texture/skybox/Factory_Sunset_Sky_Dome_LDR.asset");
-        // TextureRef skyboxTexture = EngineContext::Asset()->GetOrLoadAsset<Texture>("Asset/BuildIn/Texture/skybox/Factory_Sunset_Sky_Dome_LDR.asset");
 
         skyboxComponent->SetSkyboxTexture(skyboxTexture);
         skyboxComponent->SetIntencity(1.0f);
@@ -467,9 +455,7 @@ void InitScene()
             .loadMaterials = false,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = false,
-            .generateVirtualMesh = true,
-            .cacheCluster = false
+            .generateNanite = true,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Basic/sphere_div.obj", processSetting);
 
@@ -498,6 +484,45 @@ void InitScene()
         }
     }
 
+    // ISM全链测试段（12-13：ISM v1落地后从未被真身实例化——OnUpdate重排刀补齐OnUpdate后首个实测，
+    //   12-13目视过收官后关闭——球网格段=材质测试专用，ISM测试与之无关；翻开关可随时复测）
+    // 6×6=36实例单组件：A行1行+B行36行+逐实例×段产批；ISM v1范围=case A（非nanite）
+    if(false)
+    {
+        ModelProcessSetting processSetting =  {
+            .smoothNormal = true,
+            .flipUV = false,
+            .loadMaterials = false,
+            .tangentSpace = true,
+            .generateBVH = false,
+            .generateNanite = false,    // ISM v1=case A路径（nanite+ISM挂账未定形）
+        };
+        std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Basic/sphere_div.obj", processSetting);
+
+        std::shared_ptr<Entity> entity                          = scene->CreateEntity("ISM Sphere Grid");
+        std::shared_ptr<InstancedMeshComponent> ismComponent    = entity->AddComponent<InstancedMeshComponent>();
+        ismComponent->SetModel(model);
+
+        MaterialRef material = std::make_shared<Material>();
+        material->SetMetallic(0.5f);
+        material->SetRoughness(0.5f);
+        ismComponent->SetMaterial(material);
+
+        // 组件Transform不动（base=Identity=实例local即世界）；X=-14与MRC Sphere网格（X=-22）错开8目视可分辨
+        Vec3 offsetY = Vec3(0, 1, 0) * 1.5;
+        Vec3 offsetZ = Vec3(0, 0, 1) * 1.5;
+        for(int i = 0; i < 6; i++)
+        {
+            for(int j = 0; j < 6; j++)
+            {
+                Mat4 local = Mat4::Identity();
+                local.block<3,3>(0,0) *= 0.5f;
+                local.block<3,1>(0,3) = Vec3(-14.0f, 3.0f, 3.0f) + offsetY * i + offsetZ * j;
+                ismComponent->AddInstance(local);
+            }
+        }
+    }
+
     // Plane 1
     if(true)
     {
@@ -515,9 +540,7 @@ void InitScene()
             .loadMaterials = false,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = true,
-            .generateVirtualMesh = false,
-            .cacheCluster = false
+            .generateNanite = true,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Basic/plane.obj", processSetting);
 
@@ -548,9 +571,7 @@ void InitScene()
             .loadMaterials = false,
             .tangentSpace = false,
             .generateBVH = false,
-            .generateCluster = false,
-            .generateVirtualMesh = true,
-            .cacheCluster = false
+            .generateNanite = true,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Basic/plane_div.obj", processSetting);
 
@@ -582,9 +603,8 @@ void InitScene()
     //        .loadMaterials = false,
     //        .tangentSpace = true,
     //        .generateBVH = false,
-    //        .generateCluster = true,
-    //        .generateVirtualMesh = false,
-    //        .cacheCluster = false
+    //        .generateNanite = true,
+    //        .generateNanite = false,
     //    };
     //    std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Basic/plane.obj", processSetting);
 
@@ -613,9 +633,7 @@ void InitScene()
             .loadMaterials = false,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = false,
-            .generateVirtualMesh = false,
-            .cacheCluster = false
+            .generateNanite = false,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Basic/cube.obj", processSetting);
 
@@ -681,9 +699,7 @@ void InitScene()
             .loadMaterials = false,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = false,
-            .generateVirtualMesh = false,
-            .cacheCluster = false
+            .generateNanite = false,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Klee/klee.fbx", processSetting);
 
@@ -720,9 +736,7 @@ void InitScene()
             .loadMaterials = false,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = false,
-            .generateVirtualMesh = true,
-            .cacheCluster = false
+            .generateNanite = true,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/stanford/bunny.obj", processSetting);
 
@@ -748,19 +762,18 @@ void InitScene()
             .loadMaterials = true,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = false,
-            .generateVirtualMesh = true,
-            .cacheCluster = false,
+            .generateNanite = true,
             //.forcePngTexture = true
         };
 
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Scene/scene_fix_no_tree2.fbx", processSetting);
         
         std::vector<MaterialRef> materials;
-        for(uint32_t i = 0; i < model->GetSubmeshCount(); i++)
+        // 组件材质表键=submesh概念退役，正式按Section序填——消费面（覆盖域平铺表/
+        //  OnBuildDrawInfo顶替/RT记录行）全按Section下标读，GetSectionMaterial=模型段材质权威序
+        for(uint32_t i = 0; i < model->GetSectionCount(); i++)
         {
-            //materials.push_back(std::make_shared<Material>());
-            materials.push_back(model->GetMaterial(i));
+            materials.push_back(model->GetSectionMaterial(i));
         }
 
         meshRendererComponent->SetModel(model);
@@ -851,9 +864,7 @@ void InitScene()
             .loadMaterials = false,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = false,
-            .generateVirtualMesh = true,
-            .cacheCluster = false
+            .generateNanite = true,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Cloth/Cloth.fbx", processSetting);
 
@@ -885,9 +896,7 @@ void InitScene()
             .loadMaterials = false,
             .tangentSpace = true,
             .generateBVH = false,
-            .generateCluster = false,
-            .generateVirtualMesh = true,
-            .cacheCluster = false
+            .generateNanite = true,
         };
         std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/Basic/sphere_div.obj", processSetting);
         // std::shared_ptr<Model> model = std::make_shared<Model>("Asset/BuildIn/Model/material_ball/material_ball.fbx", processSetting);
@@ -916,7 +925,8 @@ void InitScene()
 
 int main()
 {
-
+    RegisterToyCrashHandler();              // 首觉AV打栈（独立TU，windows.h不进main.cpp）
+    setvbuf(stdout, nullptr, _IONBF, 0);    // 无缓冲——崩溃现场printf不丢（取证）
     EngineContext::Init();
 
     // InitCornellBoxScene();

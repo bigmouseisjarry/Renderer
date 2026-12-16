@@ -1,6 +1,5 @@
 #pragma once
 
-#include "Core/Serialize/Serializable.h"
 #include "MeshCluster.h"
 
 #include <assert.h>
@@ -50,20 +49,21 @@
 
 class Mesh;
 
-class VirtualMesh 
+class VirtualMesh
 {
 public:
-    void Build(MeshRef mesh);
+    // clusterGroups=Build期transient产物（树构建/统计的输入），经out参数交还调用方后即弃——不驻留本类。
+    // triangleLabels：逐三角材质标签（Section下标，与mesh三角序对齐；nullptr=全0）
+    void Build(MeshRef mesh, std::vector<MeshClusterGroup>& outClusterGroups,
+        const std::vector<uint32_t>* triangleLabels = nullptr);
 
     std::vector<std::shared_ptr<MeshCluster>> clusters;
-    std::vector<std::shared_ptr<MeshClusterGroup>> clusterGroups;
-    uint32_t numMipLevel;   
+    uint32_t numMipLevel;
 
-private:
-    BeginSerailize()
-    SerailizeEntry(clusters)
-    SerailizeEntry(clusterGroups)
-    SerailizeEntry(numMipLevel)
-    EndSerailize
+    // 空间数据（Mesh等价面，：lod0簇bounds并集——几何真身的自洽派生（lod0=输入网格精确分区，
+    // Build内assert逐位对账=分区精确性免费验证）。消费者=OBJECTS行bounds等；输入段mesh据此Build后即释放
+    AxisAlignedBox aabb;
+    BoundingSphere sphere;
+    BoundingBox box;
 };
 

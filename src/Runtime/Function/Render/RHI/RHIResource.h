@@ -128,10 +128,38 @@ public:
 	virtual void* Map() = 0;
 	virtual void UnMap() = 0;
 
+	// debug命名（Nsight身份自报；RDG池跨节点复用=每次分发重命名——创建时定名会说谎）
+	virtual void SetDebugName(const std::string& name) {}
+
+	// BDA设备地址
+	virtual uint64_t GetAddress() const { return 0; }
+
 	inline const RHIBufferInfo& GetInfo() const {return info; }
 
 protected:
 	RHIBufferInfo info;
+};
+
+// Dgc
+class RHIDgcExecution : public RHIResource
+{
+public:
+	RHIDgcExecution(const RHIDgcExecutionInfo& info)
+		: RHIResource(RHI_DGC_EXECUTION), info(info) {}
+
+	virtual void UpdatePipeline(uint32_t pipelineIndex, RHIGraphicsPipelineRef pipeline) = 0;   // 注册管线（write-once内部）
+
+	virtual RHIGraphicsPipelineRef GetInitialPipeline() const = 0;   // Draw预绑保底（文法layout创建当事人）
+	virtual RHIBufferRef GetPreprocessBuffer() const = 0;            // 汇编产物（本实例恰一块）
+	virtual uint64_t GetCommandsLayout() const = 0;                  // VkIndirectCommandsLayoutEXT
+	virtual uint64_t GetExecutionSet() const = 0;                    // VkIndirectExecutionSetEXT
+	virtual uint32_t GetMaxSequenceCount() const = 0;                // 行数上限（=preprocess查询口径）
+	virtual uint32_t GetMaxDrawCount() const = 0;                    // 每序列draw数（恒1）
+	virtual uint32_t GetStreamStride() const = 0;                    // 行宽（=文法indirectStride）
+	virtual uint32_t GetPreprocessSize() const = 0;                  // 汇编产物字节（查询口径）
+
+protected:
+	RHIDgcExecutionInfo info;
 };
 
 class RHITextureView : public RHIResource
@@ -157,6 +185,9 @@ public:
 	{}
 
 	Extent3D MipExtent(uint32_t mipLevel);
+
+	// debug命名（同RHIBuffer；RDG池每次分发重命名）
+	virtual void SetDebugName(const std::string& name) {}
 
 	inline const TextureSubresourceRange& GetDefaultSubresourceRange() const 	{ return defaultRange; }
 	inline const TextureSubresourceLayers& GetDefaultSubresourceLayers() const 	{ return defaultLayers; }
@@ -220,8 +251,6 @@ protected:
 	RHIShaderBindingTableInfo info;
 };
 
-// TLAS为纯被动资源：构建/更新的唯一帧内入口是RHICommandList::BuildTopLevelAccelerationStructure
-// （一步完成instance写入+乒乓mode推导+录制），类自身不再暴露任何构建方法
 class RHITopLevelAccelerationStructure : public RHIResource
 {
 public:
@@ -230,11 +259,14 @@ public:
 	, info(info)
 	{}
 
-	// 乒乓refit的另一帧槽（持有方在全部槽创建完后互指；构建mode推导须读对端上次构建的count）
-	virtual void SetPeer(RHITopLevelAccelerationStructureRef peer) = 0;
-
 	// AS存储buffer（RDG以imported buffer的形式为其建立依赖边与屏障）
 	virtual RHIBufferRef GetStorageBuffer() const = 0;
+
+	// 实例buffer暴露
+	virtual RHIBufferRef GetInstanceBuffer() const = 0;
+
+	// TLAS设备地址
+	virtual uint64_t GetAddress() { return 0; }
 
 	const RHITopLevelAccelerationStructureInfo& GetInfo() const { return info; }
 
@@ -252,8 +284,50 @@ public:
 
 	const RHIBottomLevelAccelerationStructureInfo& GetInfo() const { return info; }
 
+	// BL AS设备地址
+	virtual uint64_t GetAddress() { return 0; }
+
 protected:
 	RHIBottomLevelAccelerationStructureInfo info;
+};
+
+// clasp
+class RHIClusterAccelerationStructurePool : public RHIResource
+{
+public:
+	RHIClusterAccelerationStructurePool(const RHIClusterAccelerationStructureInfoNV& info)
+	: RHIResource(RHI_CLUSTER_ACCELERATION_STRUCTURE_POOL)
+	, info(info)
+	{}
+
+	// 逐簇设备地址（模型内下标=descs装配序；EXPLICIT固定stride——薄顶盖引用/命中解页的稳定钥匙）
+	virtual uint64_t GetClusterAddress(uint32_t i) const { return 0; }
+	virtual uint32_t GetClusterCount() const { return 0; }
+
+	// 池宿主（显存账/diag用；AS内存住所）
+	virtual RHIBufferRef GetPoolBuffer() const { return nullptr; }
+
+protected:
+	RHIClusterAccelerationStructureInfoNV info;
+};
+
+// cblas
+class RHIClusterBottomLevelStructure : public RHIResource
+{
+public:
+	RHIClusterBottomLevelStructure(const RHIClusterBottomLevelStructureInfo& info)
+	: RHIResource(RHI_CLUSTER_BOTTOM_LEVEL_STRUCTURE)
+	, info(info)
+	{}
+
+	// 官方注册地址
+	virtual uint64_t GetAddress() { return 0; }
+
+	// carve尺寸
+	virtual uint64_t GetSize() const { return 0; }
+
+protected:
+	RHIClusterBottomLevelStructureInfo info;
 };
 
 //根签名，描述符 ////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -320,9 +394,14 @@ class RHIRayTracingPipeline : public RHIResource
 {
 public:
 	RHIRayTracingPipeline(const RHIRayTracingPipelineInfo& info)
-	: RHIResource(RHI_RAY_TRACING_PIPELINE) 
+	: RHIResource(RHI_RAY_TRACING_PIPELINE)
 	, info(info)
 	{}
+
+	// v2SBT record payload写入——data=recordCount条payloadSize紧密排布的行数据，
+	// 逐record散射到hit区(句柄后)；payloadSize=0的管线为no-op。RT记录表由RenderRayTraceManager收集后逐帧喂数
+	virtual void UpdateHitRecordPayload(const void* data, uint32_t recordCount) {}
+	virtual uint32_t GetHitRecordCount() const { return 0; }
 
 protected:
 	RHIRayTracingPipelineInfo info;
@@ -373,15 +452,10 @@ public:
 
 	// 按pass名的跨帧执行耗时估计（EMA，ResolveFrame持续更新；跨帧槽共享——同一渲染负载下
 	// 两帧槽的pass耗时统计同源）。未命中返回fallback。供QueueSchedule的HEFT调度做权重
-	// （2026-09-11：调度器从NodeType+白名单升级为EFT决策，需要pass级历史耗时）
+	// 
 	virtual double GetPassDurationMs(const std::string& passName, double fallbackMs) const { return fallbackMs; }
 
 protected:
 	RHIRenderQueryInfo info;
 };
-
-//TODO RenderQuery	StagingBuffer用于拷贝GPU到CPU
-
-
-
 

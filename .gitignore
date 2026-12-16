@@ -8,3 +8,5 @@ vsxmake2026/
 
 *.spv
 *.log
+framedump/
+*.log

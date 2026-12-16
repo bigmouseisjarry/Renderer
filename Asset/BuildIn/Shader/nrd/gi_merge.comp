@@ -36,6 +36,17 @@ void main()
 
     vec3 di = imageLoad(FINAL_COLOR, pixel).xyz;    // DI终值（①覆盖写；太阳段SIGMA开启时不写入本图）
 
+    // 天空早退（12-09黑楔NaN案结案）：NRD不处理sky区（规范行为）→REBLUR/RELAX/SIGMA输出缓冲在sky区
+    //   =未定义池化残留（随视角变化，残留为NaN/巨大值时显形=黑楔+弧噪）；NaN×0=NaN，demodulate挡不住——
+    //   sun/gi两项对sky无权产出，di（①emission直通）即sky终值
+    // 天空早退（12-09黑楔案定案）：skybox掠射三角形的插值/读写舍入使深度=1.0-ε（ε≈float32若干ULP≈2e-7）——
+    //   Nsight六位小数与灰度可视化均不可见，但==1.0f逐bit判等失败→判等族全线踩雷——阈值化（0.99999=视距990m@far1000）
+    if(FetchDepthTex(pixel) > 0.99999f)
+    {
+        imageStore(OUT_COLOR, pixel, vec4(di, 1.0f));
+        return;
+    }
+
     vec3 sun = vec3(0.0f);
     if(SETTING.applySunShadow != 0u)
     {

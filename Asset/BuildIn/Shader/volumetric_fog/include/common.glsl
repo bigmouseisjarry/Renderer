@@ -10,7 +10,6 @@
 #include "../../include/light.glsl"
 #include "../../include/reprojection.glsl"
 #include "../../include/gizmo.glsl"
-#include "../../include/surface_cache.glsl"
 ivec3 FetchVolumetricClusterID(vec3 ndc)
 {
     vec2 coord = NDCToScreen(ndc.xy) + 0.5 * vec2(1.0 / WINDOW_WIDTH, 1.0 / WINDOW_WIDTH);	//需要加上一点偏移

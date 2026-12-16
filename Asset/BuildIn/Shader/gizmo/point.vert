@@ -7,9 +7,9 @@ layout(location = 0) out uint OUT_ID;
 
 void main() 
 {
-    uint objectID               = gl_InstanceIndex;
+    uint primitiveInstanceID               = gl_InstanceIndex;
     
-    OUT_ID = objectID;
+    OUT_ID = primitiveInstanceID;
 }
 
 

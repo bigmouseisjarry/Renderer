@@ -24,8 +24,8 @@ void Emit(vec3 from, vec3 to, vec4 color)
 
 void main()
 {
-	uint objectID = IN_ID[0];
-    GizmoLineInfo info           = GIZMO_DRAW_DATA.lines[objectID];
+	uint primitiveInstanceID = IN_ID[0];
+    GizmoLineInfo info           = GIZMO_DRAW_DATA.lines[primitiveInstanceID];
 
     Emit(info.from, info.to, info.color);
 }

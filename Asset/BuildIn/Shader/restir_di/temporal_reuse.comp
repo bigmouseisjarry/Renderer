@@ -39,7 +39,7 @@ void main()
 	DIReservoir res = NewDIReservoir();
 	RANDSTATE((pixel.y + WINDOW_HEIGHT) * GLOBAL_SETTING.totalTicks + (pixel.x + WINDOW_WIDTH));
 
-	if(depth == 1.0f)	// 无效的G-Buffer信息
+	if(depth > 0.99999f)	// 无效的G-Buffer信息（阈值化同gi_merge：skybox舍入ε）
 	{
 		RESTIR_DI_RESERVOIRS[reservoirIndex] = res;
 		return;

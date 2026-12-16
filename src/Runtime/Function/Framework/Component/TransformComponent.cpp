@@ -4,9 +4,6 @@
 #include "Function/Global/EngineContext.h"
 #include "TryGetComponent.h"
 
-CEREAL_REGISTER_TYPE(TransformComponent)
-CEREAL_REGISTER_POLYMORPHIC_RELATION(Component, TransformComponent)
-
 void TransformComponent::OnInit()
 {
     Component::OnInit();

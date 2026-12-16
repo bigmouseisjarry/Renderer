@@ -101,7 +101,10 @@ void ReSTIRDIPass::Build(RDGBuilder& builder)
             .Read(2, SET2_BINDING_HISTORY_DEPTH, 1, builder.GetTexture("Previous Depth"), VIEW_TYPE_2D, {})
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_RESERVOIRS, 0, reservoirBuf[0])
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_PREV_RESERVOIRS, 0, reservoirA)
-            .Execute([&](RDGPassContext context) {       
+            // temporal/spatial的shader遍历TLAS(restir_di audit)却无AS读边——
+            // 本pass现禁用(RESTIR_DI_PASS=nullptr)，启用前此边必须在否则复刻恒BUILD TDR
+            .ReadAccelerationStructure(2, SET2_BINDING_TLAS, builder.GetBuffer("TLAS Storage"))
+            .Execute([&](RDGPassContext context) {
 
                 RHICommandListRef command = context.command; 
                 command->SetComputePipeline(computePipeline[0]);
@@ -127,7 +130,8 @@ void ReSTIRDIPass::Build(RDGBuilder& builder)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_SETTING, 0, settingBuf)
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_RESERVOIRS, 0, reservoirBuf[0])
             .ReadWrite(2, SET2_BINDING_RESTIR_DI_RESULT_RESERVOIRS, 0, reservoirB)
-            .Execute([&](RDGPassContext context) {       
+            .ReadAccelerationStructure(2, SET2_BINDING_TLAS, builder.GetBuffer("TLAS Storage"))
+            .Execute([&](RDGPassContext context) {
 
                 RHICommandListRef command = context.command; 
                 command->SetComputePipeline(computePipeline[1]);
@@ -155,6 +159,7 @@ void ReSTIRDIPass::Build(RDGBuilder& builder)
             .Read(2, SET2_BINDING_HISTORY_DEPTH, 0, builder.GetTexture("Depth"))
             .Read(2, SET2_BINDING_HISTORY_DEPTH, 1, builder.GetTexture("Previous Depth"), VIEW_TYPE_2D, {})
             .ReadWrite(2, SET2_BINDING_DI_DIFFUSE_COLOR, 0, restirDiffuseColor)
+            .ReadAccelerationStructure(2, SET2_BINDING_TLAS, builder.GetBuffer("TLAS Storage"))
             .Execute([&](RDGPassContext context) {       
 
                 RHICommandListRef command = context.command; 

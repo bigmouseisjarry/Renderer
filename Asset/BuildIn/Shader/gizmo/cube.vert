@@ -8,8 +8,8 @@ layout(location = 0) out vec4 VIS_OUT_COLOR;
 
 void main() 
 {
-    uint objectID               = gl_InstanceIndex;
-    GizmoBoxInfo info           = GIZMO_DRAW_DATA.boxes[objectID];
+    uint primitiveInstanceID               = gl_InstanceIndex;
+    GizmoBoxInfo info           = GIZMO_DRAW_DATA.boxes[primitiveInstanceID];
 
     VIS_OUT_COLOR                   = info.color;
 

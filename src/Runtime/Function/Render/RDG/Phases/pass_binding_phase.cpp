@@ -1,6 +1,7 @@
 #include "pass_binding_phase.h"
 #include "Function/Global/EngineContext.h"
 #include "Function/Render/RDG/RDGPool.h"
+#include "Core/Log/Log.h"
 #include <algorithm>
 #include <cassert>
 #include <utility>
@@ -126,6 +127,7 @@ void PassBindingPhase::allocate_resources(RDGDependencyGraphRef graph)
 
         auto pooledTexture = RDGTexturePool::Get(EngineContext::ThreadPool()->ThreadFrameIndex())->Allocate(textureNode->info);
         textureNode->texture = pooledTexture.texture;
+        textureNode->texture->SetDebugName(textureNode->Name());    // 刀E：RDG节点名直通——池跨节点复用=每次分发重命名（创建时定名会说谎）
         textureNode->initState = pooledTexture.state;
         textureNode->initFamily = pooledTexture.queueFamily;    // 池化跨帧归属族（阶段7帧首acquire判定）
         assert(textureNode->info == pooledTexture.texture->GetInfo());
@@ -142,6 +144,7 @@ void PassBindingPhase::allocate_resources(RDGDependencyGraphRef graph)
 
         auto pooledBuffer = RDGBufferPool::Get(EngineContext::ThreadPool()->ThreadFrameIndex())->Allocate(bufferNode->info);
         bufferNode->buffer = pooledBuffer.buffer;
+        bufferNode->buffer->SetDebugName(bufferNode->Name());    // 刀E：RDG节点名直通（同纹理侧——分发时重命名）
         bufferNode->initState = pooledBuffer.state;
         // 池Key仅{usage,type,flag}，size够大即复用，物理size可能大于声明——
         // 与纹理路径（精确匹配仅断言）不同，此处回写是承重的，勿删
@@ -315,6 +318,21 @@ void PassBindingPhase::prepare_descriptor_sets(RDGDependencyGraphRef graph)
 
             if((edge->asShaderRead || edge->asShaderReadWrite) && descriptor != nullptr)
             {
+                // AS边分流——描述符写节点携带的TLAS句柄而非storage buffer
+                // （buffer本尊只是依赖追踪的锚；RHIDescriptorUpdateInfo.tlas路径现成，SetTLAS退役）
+                if (edge->type == RESOURCE_TYPE_RAY_TRACING)
+                {
+                    RHIDescriptorUpdateInfo updateInfo = {
+                        .binding = edge->binding,
+                        .index = edge->index,
+                        .resourceType = edge->type,
+                        .tlas = buffer->accelerationStructure
+                    };
+                    descriptor->UpdateDescriptor(updateInfo);
+                    if (edge->set == 2) set2Written[edge->binding].insert(edge->index);
+                    return;
+                }
+
                 RHIDescriptorUpdateInfo updateInfo = {
                     .binding = edge->binding,
                     .index = edge->index,

@@ -10,7 +10,6 @@
 #include "../../include/light.glsl"
 #include "../../include/reprojection.glsl"
 #include "../../include/gizmo.glsl"
-#include "../../include/surface_cache.glsl"
 
 #define NRD_GLSL 1
 #include "../NRD.hlsli"

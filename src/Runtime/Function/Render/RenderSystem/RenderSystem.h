@@ -6,7 +6,8 @@
 #include "Function/Render/RDG/RDGCompiler.h"
 #include "RenderLightManager.h"
 #include "RenderMeshManager.h"
-#include "RenderSurfaceCacheManager.h"
+#include "Function/Render/RenderResource/RenderNaniteManager.h"
+#include "RenderRayTraceManager.h"
 
 #include <array>
 #include <memory>
@@ -31,8 +32,6 @@ public:
     void BuildRDG();
     void ExecuteRDG();
 
-    void SetSurfaceCacheUpdate(bool update)                                                 { surfaceCacheManager->SetDynamicUpdate(update); }
-    void SetSurfaceCacheFixScale(bool fixScale)                                             { surfaceCacheManager->SetFixScale(fixScale); }
 
     const std::array<std::shared_ptr<RenderPass>, PASS_TYPE_MAX_CNT>& GetPasses()           { return passes; }
     const std::array<std::shared_ptr<MeshPass>, MESH_PASS_TYPE_MAX_CNT>& GetMeshPasses()    { return meshPasses; }
@@ -48,8 +47,9 @@ public:
     RHISwapchainRef GetSwapchain()  { return swapchain; }
 
     inline std::shared_ptr<RenderMeshManager> GetMeshManager()                  { return meshManager; }
+    inline std::shared_ptr<RenderNaniteManager> GetNaniteManager()              { return naniteManager; }
+    inline std::shared_ptr<RenderRayTraceManager> GetRayTraceManager()          { return rayTraceManager; }
     inline std::shared_ptr<RenderLightManager> GetLightManager()                { return lightManager; }
-    inline std::shared_ptr<RenderSurfaceCacheManager> GetSurfaceCacheManager()  { return surfaceCacheManager; }
     RenderGlobalSetting* GetGlobalSetting()                                     { return &globalSetting; }
     RDGDependencyGraphRef GetRDGDependenctyGraph()                                   { return rdgDependencyGraph; }
 
@@ -90,7 +90,8 @@ private:
     void EnsureQueueFrameSlots(PerFrameCommonResource& resource, const QueueScheduleConfig& config);
 
     std::shared_ptr<RenderMeshManager> meshManager;
+    std::shared_ptr<RenderNaniteManager> naniteManager;
+    std::shared_ptr<RenderRayTraceManager> rayTraceManager;
     std::shared_ptr<RenderLightManager> lightManager;
-    std::shared_ptr<RenderSurfaceCacheManager> surfaceCacheManager;
 };
 

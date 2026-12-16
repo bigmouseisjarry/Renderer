@@ -94,7 +94,7 @@ public:
 
     struct Key
     {
-        Key(const RHITextureInfo& info) 
+        Key(const RHITextureInfo& info)
         : info(info)
         {}
 
@@ -107,7 +107,7 @@ public:
 
         struct Hash {
             size_t operator()(const Key& a) const {
-                return MurmurHash64A(&a, sizeof(Key), 0);  
+                return MurmurHash64A(&a, sizeof(Key), 0);
             }
         };
     };

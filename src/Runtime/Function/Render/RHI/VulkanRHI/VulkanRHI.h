@@ -9,6 +9,8 @@
 
 #include <memory>
 #include <volk.h>
+// VulkanClusterNV.h shim已删——volk升级至369（原274无VK_NV_cluster_acceleration_structure
+// 声明，shim全套自备）；本SDK头（vulkan_core.h 341）自带官方声明，volk按扩展宏自动挂载入口指针
 #include <vma.h>
 #include <array>
 #include <cstdint>
@@ -67,6 +69,14 @@ public:
 
     virtual RHIBottomLevelAccelerationStructureRef CreateBottomLevelAccelerationStructure(const RHIBottomLevelAccelerationStructureInfo& info) override final;
 
+    // clasp/cblas工厂
+    virtual RHIClusterAccelerationStructurePoolRef CreateClusterAccelerationStructuresNV(const RHIClusterAccelerationStructureInfoNV& info) override final;
+    
+    virtual RHIClusterBottomLevelStructureRef CreateClusterBottomLevelStructure(const RHIClusterBottomLevelStructureInfo& info) override final;
+
+    // 薄顶盖host尺寸查询 + buffer设备地址
+    virtual uint64_t QueryClusterBottomLevelBuildSizeNV(uint32_t maxTotalClusters, uint32_t maxClustersPerAS, uint64_t* outScratch = nullptr, uint32_t maxASCount = 1) override final;
+
     //根签名，描述符 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 
     virtual RHIRootSignatureRef CreateRootSignature(const RHIRootSignatureInfo& info) override final;
@@ -74,6 +84,8 @@ public:
     //管线状态 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 
     virtual RHIGraphicsPipelineRef CreateGraphicsPipeline(const RHIGraphicsPipelineInfo& info) override final;
+
+    virtual RHIDgcExecutionRef CreateDgcExecution(const RHIDgcExecutionInfo& info) override final;   // 段执行器
 
     virtual RHIComputePipelineRef CreateComputePipeline(const RHIComputePipelineInfo& info) override final;
 
@@ -108,8 +120,16 @@ public:
 
     VkPhysicalDeviceRayTracingPipelinePropertiesKHR GetRayTracingPipelineProperties() { return rayTracingPipelineProperties; }
 
+    // NV cluster acceleration structure 属性
+    // feature/扩展在CreateLogicalDevice启用）
+    VkPhysicalDeviceClusterAccelerationStructurePropertiesNV GetClusterAccelerationStructureProperties() { return clusterAccelerationProperties; }
+
     // 管线可执行信息已启用（VK_KHR_pipeline_executable_properties；[PipelineStats]诊断的前提）
     bool GetPipelineExecutableInfo() const { return pipelineExecutableInfo; }
+
+    // maintenance5已启用（★12-15 VUID刀：DGC的required依赖01387+INDIRECT_BINDABLE旗标载体
+    // VkPipelineCreateFlags2CreateInfo的宿主——图形管线pNext按此门挂flags2）
+    bool GetMaintenance5Enabled() const { return maintenance5Enabled; }
 
 private:
 
@@ -126,6 +146,7 @@ private:
     VkPhysicalDeviceSamplerFilterMinmaxProperties filterMinmaxProperties;           //采样器特性
     VkPhysicalDeviceRayTracingPipelinePropertiesKHR rayTracingPipelineProperties;   //光追特性
     std::vector<std::string> supportedExtensions;                                   //支持的全部扩展名
+    VkPhysicalDeviceClusterAccelerationStructurePropertiesNV clusterAccelerationProperties{};   //对齐/上限属性（properties2链）
 
     // 逻辑设备
     VkDevice logicalDevice;
@@ -154,6 +175,9 @@ private:
 
     // 管线可执行信息（诊断开关开启且设备支持扩展时为true）
     bool pipelineExecutableInfo = false;
+
+    // maintenance5（★12-15 VUID刀：随DGC扩展同入=01387依赖；图形管线flags2旗标载体）
+    bool maintenance5Enabled = false;
 
     void CreateInstance();
     void CreatePhysicalDevice();
@@ -192,10 +216,13 @@ public:
 
     virtual void CopyTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource) override final;
 
+    virtual void BlitTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource, FilterType filter = FILTER_TYPE_NEAREST) override final;   // 12-07实验
+
     virtual void GenerateMips(RHITextureRef src) override final;
 
-    // TLAS帧内构建/更新的唯一实现点（friend直捣VulkanRHITopLevelAccelerationStructure私有成员）
     virtual void BuildTopLevelAccelerationStructure(RHITopLevelAccelerationStructureRef tlas, const std::vector<RHIAccelerationStructureInstanceInfo>& instances) override final;
+
+    virtual void BuildClusterBottomLevelStructuresNV(const RHIClusterBottomLevelBuildInfoNV& buildInfo) override final;
 
     virtual void PushEvent(const std::string& name, Color3 color) override final;
 
@@ -241,6 +268,8 @@ public:
 
     virtual void DrawIndirect(RHIBufferRef argumentBuffer, uint32_t offset, uint32_t drawCount) override final;
 
+    virtual void ExecuteGeneratedCommandsEXT(const RHIGeneratedCommandsInfoEXT& info) override final; 
+
     virtual void DrawIndexedIndirect(RHIBufferRef argumentBuffer, uint32_t offset, uint32_t drawCount) override final;
 
     virtual void* RawHandle() override final { return handle; }
@@ -258,7 +287,6 @@ public:
 private:
     VkCommandBuffer handle;
     VulkanRHICommandPool* pool;
-    VkDevice logicalDevice = VK_NULL_HANDLE;    // TLAS构建入口取buffer设备地址用
 
     // VulkanRHIRenderPass* renderPass;                // 运行时状态，随指令变化
     VulkanRHIGraphicsPipeline* graphicsPipeline;
@@ -288,7 +316,9 @@ public:
 
     virtual void CopyTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource) override final;
 
-    virtual void GenerateMips(RHITextureRef src) override final;  
+    virtual void BlitTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource, FilterType filter = FILTER_TYPE_NEAREST) override final;   // 12-07实验
+
+    virtual void GenerateMips(RHITextureRef src) override final;
 
     VkCommandBuffer GetHandle() { return handle; }
 

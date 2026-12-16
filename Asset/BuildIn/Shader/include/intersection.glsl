@@ -259,10 +259,6 @@ bool ProjectSphere(vec3 c, float r, mat4 view, float znear, float P00, float P11
     return ProjectSphereView(cv.xyz, r, znear, P00, P11, aabb);
 }
 
-
-
-//以下函数还没测试，坐标系还是错的，估计也得按上面两个函数这样改//////////////////////////////////////////////////////////////////////////////////////////////////
-
 bool ProjectBox(vec3 bmin, vec3 bmax, float znear, mat4 viewProjection, out vec4 aabb)
 {
     vec4 SX = vec4(bmax.x - bmin.x, 0.0, 0.0, 0.0) * viewProjection;

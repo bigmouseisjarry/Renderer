@@ -75,39 +75,6 @@ void RHICommandList::Submit(const RHIQueueSubmitBatch& batch)
     info.context->Submit(batch, contexts);
 }
 
-void RHICommandList::Execute(RHIFenceRef signalFence, RHISemaphoreRef waitSemaphore, RHISemaphoreRef signalSemaphore)
-{
-    ReplayList(this);
-
-    // 单列表批次
-    RHIQueueSubmitBatch batch;
-    batch.queue = GetQueue();
-    batch.signalFence = signalFence;
-    if (waitSemaphore != nullptr)
-        batch.waits.push_back({waitSemaphore, 0, false, RESOURCE_STATE_UNDEFINED});   // UNDEFINED=宽掩码约定（如swapchain acquire）
-    if (signalSemaphore != nullptr)
-        batch.signals.push_back({signalSemaphore, 0, false});
-
-    std::vector<RHICommandContextRef> contexts = {info.context};
-    info.context->Submit(batch, contexts);
-}
-
-void RHICommandList::ExecuteBatch(const std::vector<RHICommandListRef>& lists, RHIFenceRef signalFence, RHISemaphoreRef waitSemaphore, RHISemaphoreRef signalSemaphore)
-{
-    if (lists.empty()) return;
-
-    RHIQueueSubmitBatch batch;
-    batch.queue = lists.front()->GetQueue();
-    batch.commandLists = lists;
-    batch.signalFence = signalFence;
-    if (waitSemaphore != nullptr)
-        batch.waits.push_back({waitSemaphore, 0, false, RESOURCE_STATE_UNDEFINED});
-    if (signalSemaphore != nullptr)
-        batch.signals.push_back({signalSemaphore, 0, false});
-
-    lists.front()->Submit(batch);   // 载体=首列表（同队列断言在Submit内）
-}
-
 void RHICommandList::ExecuteQueueSubmitPlan(const RHIQueueSubmitPlan& plan)
 {
     // 载体=this：各批次目标队列由批次显式携带，与载体归属无关；
@@ -162,6 +129,13 @@ void RHICommandList::CopyTexture(RHITextureRef src, TextureSubresourceLayers src
     else ADD_COMMAND(CopyTexture, src, srcSubresource, dst, dstSubresource);
 }
 
+void RHICommandList::BlitTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource, FilterType filter)
+{
+    COMMANDLIST_DEBUG_OUTPUT();
+    if(info.byPass) info.context->BlitTexture(src, srcSubresource, dst, dstSubresource, filter);
+    else ADD_COMMAND(BlitTexture, src, srcSubresource, dst, dstSubresource, filter);
+}
+
 void RHICommandList::GenerateMips(RHITextureRef src)
 {
     COMMANDLIST_DEBUG_OUTPUT();
@@ -174,6 +148,13 @@ void RHICommandList::BuildTopLevelAccelerationStructure(RHITopLevelAccelerationS
     COMMANDLIST_DEBUG_OUTPUT();
     if(info.byPass) info.context->BuildTopLevelAccelerationStructure(tlas, instances);
     else ADD_COMMAND(BuildTLAS, tlas, instances);
+}
+
+void RHICommandList::BuildClusterBottomLevelStructuresNV(const RHIClusterBottomLevelBuildInfoNV& buildInfo)
+{
+    COMMANDLIST_DEBUG_OUTPUT();
+    if(info.byPass) info.context->BuildClusterBottomLevelStructuresNV(buildInfo);
+    else ADD_COMMAND(BuildThinCapsNV, buildInfo);
 }
 
 void RHICommandList::PushEvent(const std::string& name, Color3 color) 
@@ -323,12 +304,21 @@ void RHICommandList::DrawIndexed(uint32_t indexCount, uint32_t instanceCount, ui
     else ADD_COMMAND(DrawIndexed, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 }
 
-void RHICommandList::DrawIndirect(RHIBufferRef argumentBuffer, uint32_t offset, uint32_t drawCount) 
+void RHICommandList::DrawIndirect(RHIBufferRef argumentBuffer, uint32_t offset, uint32_t drawCount)
 {
     COMMANDLIST_DEBUG_OUTPUT();
     if(info.byPass) info.context->DrawIndirect(argumentBuffer, offset, drawCount);
     else ADD_COMMAND(DrawIndirect, argumentBuffer, offset, drawCount);
 }
+
+void RHICommandList::ExecuteGeneratedCommandsEXT(const RHIGeneratedCommandsInfoEXT& genInfo)
+{
+    COMMANDLIST_DEBUG_OUTPUT();
+    if (info.byPass) info.context->ExecuteGeneratedCommandsEXT(genInfo);
+    else ADD_COMMAND(ExecuteGeneratedCommandsEXT, genInfo);
+}
+
+void RHICommandExecuteGeneratedCommandsEXT::Execute(RHICommandContextRef context) { context->ExecuteGeneratedCommandsEXT(info); }
 
 void RHICommandList::DrawIndexedIndirect(RHIBufferRef argumentBuffer, uint32_t offset, uint32_t drawCount)
 {
@@ -395,6 +385,11 @@ void RHICommandListImmediate::CopyTexture(RHITextureRef src, TextureSubresourceL
     ADD_COMMAND_IMMEDIATE(CopyTexture, src, srcSubresource, dst, dstSubresource);
 }
 
+void RHICommandListImmediate::BlitTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource, FilterType filter)
+{
+    ADD_COMMAND_IMMEDIATE(BlitTexture, src, srcSubresource, dst, dstSubresource, filter);
+}
+
 void RHICommandListImmediate::GenerateMips(RHITextureRef src)
 {
     ADD_COMMAND_IMMEDIATE(GenerateMips, src);   
@@ -417,15 +412,17 @@ void RHICommandCopyBuffer::Execute(RHICommandContextRef context) { context->Copy
 
 void RHICommandCopyTexture::Execute(RHICommandContextRef context) { context->CopyTexture(src, srcSubresource, dst, dstSubresource); }
 
+void RHICommandBlitTexture::Execute(RHICommandContextRef context) { context->BlitTexture(src, srcSubresource, dst, dstSubresource, filter); }
+
 void RHICommandGenerateMips::Execute(RHICommandContextRef context) { context->GenerateMips(src); }
 
 void RHICommandBuildTLAS::Execute(RHICommandContextRef context) { context->BuildTopLevelAccelerationStructure(tlas, instances); }
 
+void RHICommandBuildThinCapsNV::Execute(RHICommandContextRef context) { context->BuildClusterBottomLevelStructuresNV(buildInfo); }
+
 void RHICommandPushEvent::Execute(RHICommandContextRef context) { context->PushEvent(name, color); }
 
 void RHICommandPopEvent::Execute(RHICommandContextRef context) { context->PopEvent(); }
-
-// void RHICommandBeginRendering::Execute(RHICommandContextRef context) { context->BeginRendering(rendering); }
 
 void RHICommandBeginRendering::Execute(RHICommandContextRef context) { context->BeginRendering(rendering); }
 
@@ -484,5 +481,7 @@ void RHICommandImmediateCopyBufferToTexture::Execute(RHICommandContextImmediateR
 void RHICommandImmediateCopyBuffer::Execute(RHICommandContextImmediateRef context) { context->CopyBuffer(src, srcOffset, dst, dstOffset, size); }
 
 void RHICommandImmediateCopyTexture::Execute(RHICommandContextImmediateRef context) { context->CopyTexture(src, srcSubresource, dst, dstSubresource); }
+
+void RHICommandImmediateBlitTexture::Execute(RHICommandContextImmediateRef context) { context->BlitTexture(src, srcSubresource, dst, dstSubresource, filter); }
 
 void RHICommandImmediateGenerateMips::Execute(RHICommandContextImmediateRef context) { context->GenerateMips(src); }

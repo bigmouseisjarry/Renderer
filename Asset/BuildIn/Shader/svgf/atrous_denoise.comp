@@ -56,7 +56,7 @@ void main()
         {
             ivec2 qPixel = pixel + ivec2(step * offsetx, step * offsety);
             if (any(lessThan(qPixel, ivec2(0, 0))) || any(greaterThan(qPixel, ivec2(WINDOW_WIDTH - 1, WINDOW_HEIGHT - 1)))) continue;
-            if (FetchDepthTex(qPixel) == 1.0f) continue;
+            if (FetchDepthTex(qPixel) > 0.99999f) continue;
             
             vec2 qUV        = ScreenPixToUV(qPixel); 
             {

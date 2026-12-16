@@ -1,6 +1,5 @@
 #pragma once
 
-#include "Core/Serialize/Serializable.h"
 #include "Function/Framework/Component/Component.h"
 
 #include <vector>
@@ -9,11 +8,9 @@
 
 class Scene;
 
-class Entity : public std::enable_shared_from_this<Entity> 
+class Entity : public std::enable_shared_from_this<Entity>
 {
 public:
-    void Load();
-    void Save();
     void Init();
     void Tick(float deltaTime);
 
@@ -94,14 +91,5 @@ private:
 
     std::weak_ptr<Scene> scene;
 
-private:
-    BeginSerailize()
-    SerailizeEntry(name)
-    SerailizeEntry(components)
-    SerailizeEntry(children)
-    for(auto& component : components) component->entity = weak_from_this();
-    for(auto& child : children) child->father = weak_from_this();
-    EndSerailize 
-
-    friend class Scene; // 由Scene负责创建Entity 
+    friend class Scene; // 由Scene负责创建Entity
 };

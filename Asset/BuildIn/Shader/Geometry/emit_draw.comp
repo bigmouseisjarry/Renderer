@@ -1,0 +1,73 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+// ★12-14更名：culling.comp→emit_draw.comp（旧GPUCullingPass→EmitDrawPass——本pass无剔除语义，纯判决应用+DGC产出）。
+// 帧首剔除链刀4：传统侧合成CS（演化自旧逐实例剔除体——视锥/遮挡已上移C层instance_cull.comp）。
+// 输入=C层紧凑票据{B行号,A行号}×表1(判决)×表2(配方) → 64B行+atomicAdd execCount（行写入/execCount/
+// CAP门机制原样保留=Execute侧零改动）。
+// 链路：票据→A行表1票(binTableOffset/mask/sectionCount)→按列binCol遍历段→cell≠0xFFFF→配方→行。
+// execSet=循环2按列经处理器注册的执行集下标（配方自带）；push身份={vertexID,indexID,primitiveInstanceID}+
+// materialID载荷firstInstance——CPU逐实例展开（DrawGeometryInfo/IndirectMeshDrawInfo/DrawState）全链退役。
+// 派发上界=primitiveInstanceCount（CPU对账基线≥ticketCount），越界线程静默退出
+#include "include/common.glsl"
+
+layout(push_constant) uniform CullingSetting {
+
+	uint binCol;	// 表1列号（BinColOfMeshPass：0=GBuffer/1=Depth/2=Forward/3=Sky）
+	uint viewId;	// ★期2多视图：C层视图段（meta计数器+票据窗寻址；现=0主视图）
+	uint ticketBase;	// ★期2：票据窗基址（ViewDataRow.ticketBase同源；主视图=0）
+} SETTING;
+
+#define THREAD_SIZE_X 64
+#define THREAD_SIZE_Y 1
+#define THREAD_SIZE_Z 1
+layout (local_size_x = THREAD_SIZE_X,
+		local_size_y = THREAD_SIZE_Y,
+		local_size_z = 1) in;
+void main()
+{
+	uint gID = gl_GlobalInvocationID.x;		// 票据下标（本视图窗内局部）
+
+	if(gID >= CULL_META.meta.ticketCount[SETTING.viewId]) return;   // ★期2：per-view计数器
+
+	CullTicket ticket = CULL_TICKETS.tickets[SETTING.ticketBase + gID];   // ★期2：票据窗分址
+	PrimitiveRow comp = PRIMITIVES.primitives[ticket.primitiveID];	// A行（表1票=binTableOffset/mask/sectionCount）
+
+	// 钥匙1分流（设计核心）：nanite组件票据=刀5走树领地（traversal直出簇行）——
+	// 传统合成若不跳过=同物体簇行+caseA行双画=z-fighting（nanite模型fallback IB懒加载完成后真值可画出整模型）
+	if(comp.naniteResourceEntry != 0xFFFFFFFFu) return;
+
+	for(uint s = 0; s < comp.sectionCount; s++)
+	{
+		uint cell = BIN_VERDICT_TABLE.cells[comp.binTableOffset + SETTING.binCol * MAX_SECTION_COUNT_PER_COMPONENT + s];
+		if(cell == 0xFFFF) continue;			// 本pass栏不要此段（判决INVALID）
+
+		BinRecipe recipe = BIN_RECIPE_TABLE.recipes[cell];
+
+		// ★12-15 j维退役：multipass内环删除——"同C产出×N产出"经用户裁定无活客户（多灯/split-screen
+		// 的乘法轴归视图行；多PSO材质=流内多行/配方表扩展）；set2元素轴退化到恒0
+		{
+			uint slot = atomicAdd(MESH_DGC_META[0].meta.execCount, 1);	// ★12-15词表刀：旧MESH_DRAW_SETTING[0].setting（Setting残根）
+			if(slot >= MAX_DGC_MESH_SEQUENCE_CAP) continue;	// 饱和门：场景越档=尾部丢弃，扩CAP两处同改
+
+			MeshDrawRow row;
+			row.pipelineIndex  = recipe.execSet;		// 执行集下标（循环2按列注册烙定，行@0）
+			row.pushVertexID   = recipe.vertexID;
+			row.pushIndexID    = recipe.indexID;
+			row.pushPrimitiveInstanceID = ticket.primitiveInstanceID;		// B行号（PRIMITIVE_INSTANCES钥匙）
+			row.pushPad        = 0u;
+			row.ibAddressPad   = 0u;
+			row.ibAddressLo    = recipe.ibAddr.x;           // u64=2×u32小端（types.glsl BinRecipe惯例）
+			row.ibAddressHi    = recipe.ibAddr.y;
+			row.ibSize         = recipe.ibSize;		// 绑定范围=整IB字节（覆盖firstIndex取数窗口）
+			row.ibIndexType    = recipe.indexType;		// =1=UINT32（误放0=几何全乱前科）
+			row.indexCount     = recipe.indexCount;
+			row.instanceCount  = 1u;			// 展开写者播种（零空命令）
+			row.firstIndex     = recipe.firstIndex;
+			row.vertexOffset   = recipe.vertexOffset;
+			row.firstInstance  = recipe.materialID;		// 材质id载荷（shader白嫖gl_InstanceIndex）
+			row.tailPad        = 0u;
+			MESH_DRAW_COMMANDS[0].rows[slot] = row;
+		}
+	}
+}

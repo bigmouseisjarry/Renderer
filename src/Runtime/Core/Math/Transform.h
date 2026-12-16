@@ -1,6 +1,5 @@
 #pragma once
 
-#include "Core/Serialize/Serializable.h"
 #include "Math.h"
 
 //坐标系
@@ -76,12 +75,4 @@ private:
     Vec3 right              = Vec3::UnitZ();
 
     void UpdateVector();
-
-private:
-    BeginSerailize()
-    SerailizeEntry(position)
-    SerailizeEntry(scale)
-    SerailizeEntry(rotation)
-    SetRotation(rotation);   
-    EndSerailize
 };

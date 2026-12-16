@@ -116,7 +116,9 @@ void VulkanRHIBackend::InitImGui(SDL_Window* window)
         if (err != VK_SUCCESS) LOG_FATAL("ImGui Vulkan error: %d", (int)err);
         };
 
-    std::vector<VkFormat> colorFormats = { VulkanUtil::RHIFormatToVkFormat(EngineContext::Render()->GetColorFormat()) };
+    // ★12-15 VUID刀：imgui渲染目标=EditorUI绑"Final LDR Color"（物理R16G16B16A16，12-07手术16F线性域）
+    // ——声明须跟物理格式（08910名字陷阱，GizmoPass同刀）
+    std::vector<VkFormat> colorFormats = { VulkanUtil::RHIFormatToVkFormat(EngineContext::Render()->GetHdrColorFormat()) };
 
     initInfo.PipelineInfoMain.Subpass = 0;
     initInfo.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
@@ -240,6 +242,24 @@ RHIBottomLevelAccelerationStructureRef VulkanRHIBackend::CreateBottomLevelAccele
     RegisterResource(blas);
 
     return blas;
+}
+
+// clasp工厂（建造在资源构造体内一体完成）
+RHIClusterAccelerationStructurePoolRef VulkanRHIBackend::CreateClusterAccelerationStructuresNV(const RHIClusterAccelerationStructureInfoNV& info)
+{
+    RHIClusterAccelerationStructurePoolRef pool = std::make_shared<VulkanRHIClusterAccelerationStructurePool>(info, *this);
+    RegisterResource(pool);
+
+    return pool;
+}
+
+// cblas工厂（户口在资源构造体内办理）
+RHIClusterBottomLevelStructureRef VulkanRHIBackend::CreateClusterBottomLevelStructure(const RHIClusterBottomLevelStructureInfo& info)
+{
+    RHIClusterBottomLevelStructureRef cbls = std::make_shared<VulkanRHIClusterBottomLevelStructure>(info, *this);
+    RegisterResource(cbls);
+
+    return cbls;
 }
 
 //根签名，描述符 ////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -476,6 +496,20 @@ void VulkanRHIBackend::CreatePhysicalDevice()
                     rayTracingPipelineProperties = {};
                     rayTracingPipelineProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
 
+                    bool clusterSupported = false;
+                    for(auto& supported : supportedExtensions)
+                        if(supported == VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME)
+                        {
+                            clusterSupported = true;
+                            clusterAccelerationProperties = {};
+                            clusterAccelerationProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_PROPERTIES_NV;
+                            rayTracingPipelineProperties.pNext = &clusterAccelerationProperties;    // 链入下面的properties2查询
+                            std::cout << "[CLAS] VK_NV_cluster_acceleration_structure supported" << std::endl;
+                            break;
+                        }
+                    if(!clusterSupported)
+                        LOG_FATAL("[CLAS] VK_NV_cluster_acceleration_structure not supported by device — no fallback (fail at feature-enable time)");
+
                     VkPhysicalDeviceProperties2 deviceProperties2 = {};
                     deviceProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
                     deviceProperties2.pNext = &rayTracingPipelineProperties;
@@ -564,10 +598,26 @@ void VulkanRHIBackend::CreateLogicalDevice()
     std::vector<const char*> deviceExtentions;
     for (auto extention : DEVICE_EXTENTIONS) deviceExtentions.push_back(extention);
     if (backendInfo.enableRayTracing) { for (auto extention : RAY_TRACING_DEVICE_EXTENTIONS) deviceExtentions.push_back(extention); }
+    // NV cluster acceleration structure（mesh shader同款enable-if-supported——枚举表含它才启用）
+    if (backendInfo.enableRayTracing)
+        for (auto extention : NV_CLUSTER_ACCELERATION_DEVICE_EXTENTIONS)
+            for (auto& supported : supportedExtensions)
+                if (supported == extention) { deviceExtentions.push_back(extention); break; }
     // mesh shader扩展仅在设备支持时启用（supportedExtensions来自物理设备枚举；不支持时stageFlags-parameter错误会保留）
     for (auto extention : MESH_SHADER_DEVICE_EXTENTIONS)
         for (auto& supported : supportedExtensions)
             if (supported == extention) { deviceExtentions.push_back(extention); break; }
+    // enable-if-supported（feature在下方特性链条件挂入）
+    bool dgcEnabled = false;
+    for (auto extention : DGC_DEVICE_EXTENTIONS)
+        for (auto& supported : supportedExtensions)
+            if (supported == extention) { deviceExtentions.push_back(extention); dgcEnabled = true; break; }
+    // ★12-15 VUID刀：01387=VK_EXT_device_generated_commands的required依赖VK_KHR_maintenance5缺失；
+    // 同为本刀INDIRECT_BINDABLE旗标载体VkPipelineCreateFlags2CreateInfo的宿主——随DGC同入（无DGC则管线pNext不上flags2）
+    // （宏本volk头缺字面量直写，NV_CLUSTER_ACCELERATION同款先例）
+    if (dgcEnabled)
+        for (auto& supported : supportedExtensions)
+            if (supported == "VK_KHR_maintenance5") { deviceExtentions.push_back("VK_KHR_maintenance5"); maintenance5Enabled = true; break; }
 
     // 管线可执行信息扩展
     if (backendInfo.enablePipelineExecutableDump)
@@ -619,6 +669,7 @@ void VulkanRHIBackend::CreateLogicalDevice()
     vulkan12Features.descriptorIndexing = VK_TRUE;
     vulkan12Features.bufferDeviceAddress = VK_TRUE;
     vulkan12Features.shaderOutputLayer = VK_TRUE;       // 顶点着色器写gl_Layer（VUID-08740：SPIR-V Capabilities ShaderLayer的要求）
+    vulkan12Features.shaderBufferInt64Atomics = VK_TRUE;   // ★刀6：vis buffer u64 atomicMin（{depthBits,candIdx}单字竞争——NV桌面普遍支持）
     createInfo.pNext = &vulkan12Features;
 
 	VkPhysicalDeviceVulkan13Features vulkan13Features{};                                        //1.3版本的其他支持
@@ -639,6 +690,16 @@ void VulkanRHIBackend::CreateLogicalDevice()
     mulitiViewFeatures.multiviewGeometryShader = VK_TRUE;
     mulitiViewFeatures.multiviewTessellationShader = VK_TRUE;
     dynamicVertexInputFeatures.pNext = &mulitiViewFeatures;
+
+    VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT dgcFeatures = {};
+    dgcFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT;
+    dgcFeatures.deviceGeneratedCommands = VK_TRUE;
+
+    // ★12-15 VUID刀：特性链统一尾插——原dgc/RT头/executable三处条件patch mulitiViewFeatures.pNext
+    // 互相覆写（RT开启时dgcFeatures被挤出pNext链=deviceGeneratedCommands实际未启用=VUID 11013族
+    // "feature must be enabled"真根因），线性化后全条件节点共链
+    VkBaseOutStructure* featureChainTail = (VkBaseOutStructure*)&mulitiViewFeatures;
+    if (dgcEnabled) { featureChainTail->pNext = (VkBaseOutStructure*)&dgcFeatures; featureChainTail = (VkBaseOutStructure*)&dgcFeatures; }
 
     //这个扩展已经在1.2提为core特性，可以放在VkPhysicalDeviceVulkan12Features里声明   //最开始是 VkPhysicalDeviceDescriptorIndexingFeaturesEXT
     //VkPhysicalDeviceDescriptorIndexingFeatures indexingFeatures{};                          //bindless支持，描述符索引
@@ -671,12 +732,18 @@ void VulkanRHIBackend::CreateLogicalDevice()
     rayQueryFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
     rayQueryFeatures.rayQuery = VK_TRUE;
 
+    VkPhysicalDeviceClusterAccelerationStructureFeaturesNV clusterAccelerationFeatures = {}; // CLAS（NV cluster）
+    clusterAccelerationFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV;
+    clusterAccelerationFeatures.clusterAccelerationStructure = VK_TRUE;
+
     if(backendInfo.enableRayTracing)
     {
-        mulitiViewFeatures.pNext = &deviceAddressfeture;
+        featureChainTail->pNext = (VkBaseOutStructure*)&deviceAddressfeture;
         deviceAddressfeture.pNext = &accelerationStructureFeatures;
         accelerationStructureFeatures.pNext = &rayTracingPipelineFeatures;
         rayTracingPipelineFeatures.pNext = &rayQueryFeatures;
+        rayQueryFeatures.pNext = &clusterAccelerationFeatures;    // 链尾挂cluster（探测处已FATAL兜底=RT开启恒支持）
+        featureChainTail = (VkBaseOutStructure*)&clusterAccelerationFeatures;
     }
 
     // 管线可执行信息特性
@@ -684,8 +751,7 @@ void VulkanRHIBackend::CreateLogicalDevice()
     pipelineExecutableFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
     if (pipelineExecutableInfo)
     {
-        if (backendInfo.enableRayTracing) rayQueryFeatures.pNext = &pipelineExecutableFeatures;
-        else                              mulitiViewFeatures.pNext = &pipelineExecutableFeatures;
+        featureChainTail->pNext = (VkBaseOutStructure*)&pipelineExecutableFeatures;   // 统一尾插续接（原双分支覆写消亡）
         pipelineExecutableFeatures.pipelineExecutableInfo = VK_TRUE;
     }
 
@@ -696,6 +762,7 @@ void VulkanRHIBackend::CreateLogicalDevice()
     }
 
     volkLoadDevice(logicalDevice);  //volk
+    //   属性基线=本机实测 maxTriangles/cluster=256 maxVertices=256 align=128/256）
     //volkLoadDeviceTable(struct VolkDeviceTable* table, VkDevice device);    //volk
 }
 
@@ -792,7 +859,7 @@ void VulkanRHIBackend::CreateDescriptorPool()
           { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,              4096 },
           { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,      4096 },
           { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,      4096 },
-    };
+          { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,  4096 },};
 
     //描述符池信息
     VkDescriptorPoolCreateInfo poolInfo = {};
@@ -819,6 +886,65 @@ void VulkanRHIBackend::CreateImmediateCommand()
     immediateCommand = std::make_shared<RHICommandListImmediate>(info);
 }
 
+// 批量搭建cblas
+void VulkanRHICommandContext::BuildClusterBottomLevelStructuresNV(const RHIClusterBottomLevelBuildInfoNV& buildInfo)
+{
+    if(buildInfo.modelCount == 0) return;
+
+    VkClusterAccelerationStructureClustersBottomLevelInputNV bottomLevelInput = {};
+    bottomLevelInput.sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_CLUSTERS_BOTTOM_LEVEL_INPUT_NV;
+    bottomLevelInput.maxTotalClusterCount = buildInfo.totalClustersMax;     // 总共clas上限
+    bottomLevelInput.maxClusterCountPerAccelerationStructure = buildInfo.maxClustersPerAS;  // 单cblas的clas上限
+
+    VkClusterAccelerationStructureInputInfoNV input = {};
+    input.sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV;
+    input.maxAccelerationStructureCount = buildInfo.modelCount;     // 搭建cblas数
+    input.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    input.opType = VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV;
+    input.opMode = buildInfo.useImplicit
+        ? VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV
+        : VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_EXPLICIT_DESTINATIONS_NV;  
+    input.opInput.pClustersBottomLevel = &bottomLevelInput;     
+
+    VkClusterAccelerationStructureCommandsInfoNV commands = {};
+    commands.sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_COMMANDS_INFO_NV;
+    commands.input = input;
+    commands.dstImplicitData = buildInfo.useImplicit
+        ? ResourceCast(buildInfo.implicitPoolBuffer)->GetAddress() + buildInfo.implicitPoolAddressOffset
+        : 0;   // IMPLICIT池基址=资源地址+调用方偏移（slot/奇偶sub-arena算术在manager）
+    commands.scratchData = VulkanUtil::GetBufferDeviceAddress(ResourceCast(buildInfo.scratch)->GetHandle(), Backend()->GetLogicalDevice());
+    commands.dstAddressesArray = { VulkanUtil::GetBufferDeviceAddress(ResourceCast(buildInfo.dstAddressBuffer)->GetHandle(), Backend()->GetLogicalDevice()), 8, (uint64_t)buildInfo.modelCount * 8 };
+    commands.dstSizesArray = { VulkanUtil::GetBufferDeviceAddress(ResourceCast(buildInfo.dstSizeBuffer)->GetHandle(), Backend()->GetLogicalDevice()), 4, (uint64_t)buildInfo.modelCount * 4 };
+    commands.srcInfosArray = { VulkanUtil::GetBufferDeviceAddress(ResourceCast(buildInfo.infoBuffer)->GetHandle(), Backend()->GetLogicalDevice()),
+        sizeof(VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV),
+        (uint64_t)buildInfo.modelCount * sizeof(VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV) };
+    commands.srcInfosCount = 0;                                 // host侧count=modelCount
+    commands.addressResolutionFlags = 0;
+
+    vkCmdBuildClusterAccelerationStructureIndirectNV(handle, &commands);
+}
+
+uint64_t VulkanRHIBackend::QueryClusterBottomLevelBuildSizeNV(uint32_t maxTotalClusters, uint32_t maxClustersPerAS, uint64_t* outScratch, uint32_t maxASCount)
+{
+    VkClusterAccelerationStructureClustersBottomLevelInputNV bottomLevelInput = {};
+    bottomLevelInput.sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_CLUSTERS_BOTTOM_LEVEL_INPUT_NV;
+    bottomLevelInput.maxTotalClusterCount = maxTotalClusters;
+    bottomLevelInput.maxClusterCountPerAccelerationStructure = maxClustersPerAS;
+
+    VkClusterAccelerationStructureInputInfoNV input = {};
+    input.sType = VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV;
+    input.maxAccelerationStructureCount = maxASCount ? maxASCount : 1;
+    input.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;   
+    input.opType = VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV;
+    input.opMode = VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV;   // 与build同模
+    input.opInput.pClustersBottomLevel = &bottomLevelInput;
+
+    VkAccelerationStructureBuildSizesInfoKHR size = {};
+    size.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+    vkGetClusterAccelerationStructureBuildSizesNV(logicalDevice, &input, &size);
+    if(outScratch) *outScratch = size.buildScratchSize;
+    return size.accelerationStructureSize;
+}
 
 void TextureBarrier(VkCommandBuffer commandBuffer, const RHITextureBarrier& barrier, uint32_t queueFamilyIndex = RHI_QUEUE_FAMILY_IGNORED)
 {
@@ -1082,7 +1208,6 @@ VulkanRHICommandContext::VulkanRHICommandContext(RHICommandPoolRef pool, const V
 : RHICommandContext(pool)
 {
     this->pool = ResourceCast(pool.get());
-    this->logicalDevice = backend.GetLogicalDevice();
 
     VkCommandBufferAllocateInfo allocInfo = {};
     allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -1150,9 +1275,20 @@ void VulkanRHICommandContext::Submit(const RHIQueueSubmitBatch& batch, const std
             // 窄化路径：贡献者(state,frequency)逐对展开取并——RDG折叠期已按同state OR合并
             // frequency（推导对frequency线性，合并精确）；queueFlags门控在推导函数内完成
             // （等待队列=本提交队列）。空usages走下列旧路（悬空/join/swapchain）
+            // COMMON态（池归还规范态/"任意"占位）access映射=NONE→TOP_OF_PIPE
+            //   零覆盖——种子态为COMMON的wait声明了依赖却什么都没等（G-Buffer Copy Normal/ObjectID
+            //   跨队列W-A-R每帧2条实锤）。COMMON语义="上一触未知/任意"→wait侧保守展开ALL_COMMANDS
+            //   （与空usage的宽展开约定同语义）
             for (const auto& usage : wait.waitUsages)
+            {
+                if (usage.state == RESOURCE_STATE_COMMON)
+                {
+                    stage |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    continue;
+                }
                 stage |= VulkanUtil::AccessFlagsToPipelineStageFlags(
                     VulkanUtil::ResourceStateToAccessFlags(usage.state, queueFlags), queueFlags, usage.frequency);
+            }
         }
         else if (wait.isTimeline)
         {
@@ -1213,7 +1349,7 @@ void VulkanRHICommandContext::Submit(const RHIQueueSubmitBatch& batch, const std
     VkResult err = vkQueueSubmit2(queue->GetHandle(), 1, &submitInfo, signalFence);
     if (err != VK_SUCCESS)
     {
-        LOG_FATAL("Failed to submit queue batch!");
+        LOG_FATAL("Failed to submit queue batch! VkResult=%d (-4=DEVICE_LOST,-5=OUT_OF_DEVICE_MEMORY)", (int)err);   // GPU错误定性（12-14 TDR案取证刀）
     }
 }
 
@@ -1247,14 +1383,16 @@ void VulkanRHICommandContext::CopyTexture(RHITextureRef src, TextureSubresourceL
     ::CopyTexture(handle, src, srcSubresource, dst, dstSubresource);
 }
 
+void VulkanRHICommandContext::BlitTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource, FilterType filter)
+{
+    ::BlitTexture(handle, src, dst, srcSubresource, dstSubresource, filter);   // 12-07实验：格式转换blit（16F→UNORM收口钳位）
+}
+
 void VulkanRHICommandContext::GenerateMips(RHITextureRef src)
 {
     ::GenerateMips(handle, src);
 }
 
-// TLAS帧内构建/更新的唯一实现：一步完成instance写入+乒乓mode推导+录制+状态机推进。
-// 乒乓模型：本帧构建dst=本槽TLAS，UPDATE的src=对端槽（上一帧的结果）——dst写与src读分属两buffer无同体WAR，
-// 每槽各一份instance/scratch与在飞帧结构性隔离；count门控不满足UPDATE契约时降级BUILD（VUID-03769）
 void VulkanRHICommandContext::BuildTopLevelAccelerationStructure(RHITopLevelAccelerationStructureRef tlasRef, const std::vector<RHIAccelerationStructureInstanceInfo>& instances)
 {
     VulkanRHITopLevelAccelerationStructure* tlas = ResourceCast(tlasRef).get();
@@ -1270,30 +1408,25 @@ void VulkanRHICommandContext::BuildTopLevelAccelerationStructure(RHITopLevelAcce
         memcpy(tlas->instanceBuffer->Map(), vkInstances.data(), vkInstances.size() * sizeof(VkAccelerationStructureInstanceKHR));
     }
 
-    // 1. 推导构建模式：对端槽有内容且count与对端上次构建一致→UPDATE(src=对端)；否则BUILD(src=NULL，无count契约)
-    bool update = tlas->peer != nullptr
-               && tlas->peer->hasContent
-               && (uint32_t)instances.size() == tlas->peer->lastBuildCount;
-
-    // 2. 填充构建信息（局部量：单函数构建无跨阶段状态）
+    // 1. 填充构建信息（局部量：单函数构建无跨阶段状态）
     VkAccelerationStructureGeometryKHR geometry = {};
     geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
     geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
     geometry.flags = 0;     // instances几何不在不透明度判定链上（链=ray flags>instance FORCE位>BLAS几何OPAQUE位）
     geometry.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
     geometry.geometry.instances.arrayOfPointers = VK_FALSE;
-    geometry.geometry.instances.data.deviceAddress = VulkanUtil::GetBufferDeviceAddress(ResourceCast(tlas->instanceBuffer)->GetHandle(), logicalDevice);
+    geometry.geometry.instances.data.deviceAddress = VulkanUtil::GetBufferDeviceAddress(ResourceCast(tlas->instanceBuffer)->GetHandle(), Backend()->GetLogicalDevice());
 
     VkAccelerationStructureBuildGeometryInfoKHR buildGeometryInfo = {};
     buildGeometryInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
     buildGeometryInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-    buildGeometryInfo.flags = VulkanUtil::RHIBuildFlagsToVk(tlas->info.flags);   // UPDATE契约值，逐帧不可变
+    buildGeometryInfo.flags = VulkanUtil::RHIBuildFlagsToVk(tlas->info.flags);   // 创建期烧死，帧内重读恒定
     buildGeometryInfo.geometryCount = 1;
-    buildGeometryInfo.mode = update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-    buildGeometryInfo.srcAccelerationStructure = update ? tlas->peer->handle : VK_NULL_HANDLE;
+    buildGeometryInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    buildGeometryInfo.srcAccelerationStructure = VK_NULL_HANDLE;
     buildGeometryInfo.dstAccelerationStructure = tlas->handle;
     buildGeometryInfo.pGeometries = &geometry;
-    buildGeometryInfo.scratchData.deviceAddress = VulkanUtil::GetBufferDeviceAddress(ResourceCast(tlas->scratchBuffer)->GetHandle(), logicalDevice);
+    buildGeometryInfo.scratchData.deviceAddress = VulkanUtil::GetBufferDeviceAddress(ResourceCast(tlas->scratchBuffer)->GetHandle(), Backend()->GetLogicalDevice());
 
     VkAccelerationStructureBuildRangeInfoKHR buildRangeInfo = {};
     buildRangeInfo.primitiveCount = (uint32_t)instances.size();
@@ -1301,39 +1434,17 @@ void VulkanRHICommandContext::BuildTopLevelAccelerationStructure(RHITopLevelAcce
     buildRangeInfo.firstVertex = 0;
     buildRangeInfo.transformOffset = 0;
 
-    // 3. 屏障+录制（跨帧危害均落在相邻帧对上，由RDG的storage依赖边+跨帧时间线链承担；此屏障为同命令流内构建串行化兜底）
-    VkBufferMemoryBarrier scratchBarrier{};
-    scratchBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-    scratchBarrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-    scratchBarrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-    scratchBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    scratchBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    scratchBarrier.buffer = ResourceCast(tlas->scratchBuffer)->GetHandle();
-    scratchBarrier.offset = 0;
-    scratchBarrier.size = VK_WHOLE_SIZE;
-
-    VkMemoryBarrier asBodyBarrier{};
-    asBodyBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    asBodyBarrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-    asBodyBarrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-
-    vkCmdPipelineBarrier(handle,
-        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-        0, 1, &asBodyBarrier, 1, &scratchBarrier, 0, nullptr);
-
+    // 2. 录制（UPDATE时代遗物——BUILD(src=NULL)不读旧内容；scratch每槽
+    // 独享(帧内唯一触碰者/帧N-2同槽已被fence等过)；每帧恰一次build无同流串行化需求；instance为
+    // 提交前CPU memcpy到一致内存天然可见；构建写→RT读的可见性由RDG消费者侧AS→AS屏障承担）
     VkAccelerationStructureBuildRangeInfoKHR* rangeInfo = &buildRangeInfo;
     vkCmdBuildAccelerationStructuresKHR(handle,
         1,
         &buildGeometryInfo,
-        &rangeInfo);     // 在这条指令处真正完成构建
+        &rangeInfo);     // 在这条指令处真正完成构建（恒BUILD终态：无mode推导无状态机无前置屏障）
+}
 
-    // 4. 状态机推进（lastBuildCount=本槽下次作为对端src时的03769对齐值）
-    tlas->hasContent = true;
-    tlas->lastBuildCount = (uint32_t)instances.size();
-} 
-
-void VulkanRHICommandContext::PushEvent(const std::string& name, Color3 color) 
+void VulkanRHICommandContext::PushEvent(const std::string& name, Color3 color)
 {
     VkDebugUtilsLabelEXT label_info;
     label_info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
@@ -1638,6 +1749,33 @@ void VulkanRHICommandContext::DrawIndirect(RHIBufferRef argumentBuffer, uint32_t
     vkCmdDrawIndirect(handle, ResourceCast(argumentBuffer)->GetHandle(), offset, drawCount, sizeof(RHIIndirectCommand));
 }
 
+// 段执行器一体构造（文法RHI token表直译+执行集+preprocess查询分配）
+RHIDgcExecutionRef VulkanRHIBackend::CreateDgcExecution(const RHIDgcExecutionInfo& info)
+{
+    RHIDgcExecutionRef dgcExecution = std::make_shared<VulkanRHIDgcExecution>(info, *this);
+    RegisterResource(dgcExecution);
+
+    return dgcExecution;
+}
+
+void VulkanRHICommandContext::ExecuteGeneratedCommandsEXT(const RHIGeneratedCommandsInfoEXT& info)
+{
+    VkGeneratedCommandsInfoEXT gen = {VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT};
+    gen.shaderStages            = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    gen.indirectExecutionSet    = (VkIndirectExecutionSetEXT)info.resource->GetExecutionSet();
+    gen.indirectCommandsLayout  = (VkIndirectCommandsLayoutEXT)info.resource->GetCommandsLayout();
+    gen.indirectAddress         = info.streamBuffer ? info.streamBuffer->GetAddress() : 0;
+    gen.indirectAddressSize     = info.streamSize;
+    gen.preprocessAddress       = info.preprocess ? info.preprocess->GetAddress() : 0;   // 判空=防御遗留（不变式：命令存在⟹执行器已建，恒非null）
+    gen.preprocessSize          = info.resource->GetPreprocessSize();
+    gen.maxSequenceCount        = info.resource->GetMaxSequenceCount();
+    gen.maxDrawCount            = info.resource->GetMaxDrawCount();
+    gen.sequenceCountAddress    = info.sequenceCountBuffer
+                                ? info.sequenceCountBuffer->GetAddress() + info.sequenceCountOffset : 0;
+
+    vkCmdExecuteGeneratedCommandsEXT(handle, VK_FALSE, &gen);
+}
+
 void VulkanRHICommandContext::DrawIndexedIndirect(RHIBufferRef argumentBuffer, uint32_t offset, uint32_t drawCount)
 {
     vkCmdDrawIndexedIndirect(handle, ResourceCast(argumentBuffer)->GetHandle(), offset, drawCount, sizeof(RHIIndexedIndirectCommand));
@@ -1727,6 +1865,11 @@ void VulkanRHICommandContextImmediate::CopyBuffer(RHIBufferRef src, uint64_t src
 void VulkanRHICommandContextImmediate::CopyTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource)
 {
     ::CopyTexture(handle, src, srcSubresource, dst, dstSubresource);
+}
+
+void VulkanRHICommandContextImmediate::BlitTexture(RHITextureRef src, TextureSubresourceLayers srcSubresource, RHITextureRef dst, TextureSubresourceLayers dstSubresource, FilterType filter)
+{
+    ::BlitTexture(handle, src, dst, srcSubresource, dstSubresource, filter);   // 12-07实验
 }
 
 void VulkanRHICommandContextImmediate::GenerateMips(RHITextureRef src)

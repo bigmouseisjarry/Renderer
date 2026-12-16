@@ -1,0 +1,95 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+// ★RT切割走树CS（12-05刀b）：UE GeometryClusterCutTraversal reference分支直翻
+// （NaniteClusterRayTracing.usf:206节点门/:316簇门逐字同构）。
+// ★12-16票据化刀：入口自RT_CUT_DESCRIPTORS/RT_CUT_ROOTS/卡数派发迁C层RT视图票据窗——
+// 一线程一票据（cluster_cull消费同款），卡自A行rtCard（原descriptor键接替者），根自NANITE_ASSET_TABLE
+// 资产行（与旧cutRootBuffer同源同值=nodeBase+record.roots，RNM上传期烙死恒定）。
+//
+// 认领去重（一卡每帧唯一写者合同）：RT_CUT_ERRORS.errors[card]原子交换=认领令牌——
+//   error CS（pass⓪a，RDG errors边先行）对每票据atomicMin→有票据的卡行必非NaN；
+//   首个交换到非NaN的票据WG=本卡唯一walker（cardError=取走值），交换得到全1（NaN）者=已被认领→返。
+//   交换即自净（原"读后自净"单行升级）：帧末全卡回virgin全1，零reset pass（槽位N+2复用链条闭合存续）。
+// THIN_CAP_INFOS count自复位：认领者DFS前plain清零（原elected-writer论证逐字沿用——认领合同保证单写者）。
+//
+// 门（reference分支直翻）：
+//   节点槽：cardError < maxParentLODError[s] → 下探（NaN=全false=零下探=最粗）
+//   叶簇：  cardError > cError → append（UE bSmallEnoughToDraw同款）
+// 无视锥剔除（UE reference分支无frustum——BLAS只管误差档，可见性归TLAS摆放+射线遍历；
+// 画外几何以4.0档进BLAS=对旧traversal切割的预期差异）。
+
+#include "../../include/set2/set2.glsl"        // set1链（PRIMITIVES）+set2块（票据窗/树/attached/页/CLAS桥表/THIN_CAP/CUT_ERRORS/资产表）
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform RTCutSetting {
+    uint viewId;               // ★期2消费端惯例：viewId从push给出（期3行号漂移=改C++一处零重编）
+} SETTING;
+
+void main()
+{
+    const uint t = gl_GlobalInvocationID.x;
+    if(t >= CULL_META.meta.ticketCount[SETTING.viewId]) return;    // GPU真值守卫（票据=RT视图产出）
+    const ViewDataRow view = VIEW_REGISTRY.rows[SETTING.viewId];   // 票据窗分址=行内烙定
+    const CullTicket ticket = CULL_TICKETS.tickets[view.ticketBase + t];
+
+    const PrimitiveRow comp = PRIMITIVES.primitives[ticket.primitiveID];   // A行（rtCard+钥匙1）
+    const uint card = comp.rtCard;
+    if(card == 0xFFFFFFFFu) return;                     // 双保险（C层bit1过滤后的不变量）
+    if(comp.naniteResourceEntry == 0xFFFFFFFFu) return; // 同上（票据含rtCard必有钥匙1——防御撕裂窗口）
+
+    // 认领=原子交换（见头部论证）：全1=已被同帧其他票据WG认领（或virgin=无票据=不可能到此）→返。
+    // ★本行之后零早退——认领者必走完count复位+DFS（合同完整性）
+    const uint errBits = atomicExchange(RT_CUT_ERRORS.errors[card], 0xFFFFFFFFu);
+    if(errBits == 0xFFFFFFFFu) return;
+    float cardError = uintBitsToFloat(errBits);
+
+    const NaniteAssetRow asset = NANITE_ASSET_TABLE.rows[comp.naniteResourceEntry];   // 根种子（走树种子恒定）
+
+    THIN_CAP_INFOS.info[card].count = 0u;       // 认领者DFS前自复位（唯一写者合同=原子交换认领）
+
+    // 局部栈DFS（fanout4×深~10；逐section根入栈——资产行roots[]=全局节点下标）
+    const uint STACK_SIZE = 64;
+    uint stack[STACK_SIZE];
+    uint stackTop = 0;
+    for(uint r = 0u; r < asset.rootCount && r < MAX_SECTION_COUNT_PER_COMPONENT; r++)
+        if(stackTop < STACK_SIZE) stack[stackTop++] = asset.roots[r];
+
+    while(stackTop > 0u)
+    {
+        NaniteHierarchyNode node = NANITE_HIERARCHY_NODES.slot[stack[--stackTop]];
+
+        for(uint s = 0u; s < NANITE_HIERARCHY_FANOUT; s++)
+        {
+            if(node.slotType[s] == NANITE_HIERARCHY_SLOT_DISABLED) continue;
+            if(!(cardError < node.maxParentLODError[s])) continue;    // UE reference门：预算<父并误差=本层被需要
+
+            if(node.slotType[s] == NANITE_HIERARCHY_SLOT_LEAF)
+            {
+                for(uint i = 0u; i < node.numChildren[s]; i++)
+                {
+                    uint packed = NANITE_HIERARCHY_ATTACHED.slot[node.childRef[s] + i];
+                    uint page = packed >> 16u;
+                    uint clusterInPage = packed & 0xFFFFu;
+
+                    // 解页取簇误差行（raw u32流；页头自描述基址；lodError@u32+18——traversal同款偏移）
+                    uint pageBase = page * (128u * 1024u / 4u);
+                    uint tableOffset = NANITE_PAGES.byte[pageBase + 1u];
+                    uint rowU32 = pageBase + (tableOffset + clusterInPage * 136u) / 4u;
+                    float cError = uintBitsToFloat(NANITE_PAGES.byte[rowU32 + 18u]);
+
+                    if(!(cardError > cError)) continue;    // UE bSmallEnoughToDraw：预算>簇误差=本簇可采
+
+                    // append（packed解簇号→全局簇下标→加载期烙死地址；区域定位=REGION_BASES[card]）
+                    uint gci = CLAS_PAGE_BASES.base[page] + clusterInPage;
+                    uint slot = atomicAdd(THIN_CAP_INFOS.info[card].count, 1);
+                    THIN_CAP_REFS.refs[THIN_CAP_REGION_BASES.base[card] + slot] = CLAS_ADDRESSES.address[gci];
+                }
+            }
+            else
+            {
+                if(stackTop < STACK_SIZE) stack[stackTop++] = node.childRef[s];
+            }
+        }
+    }
+}
